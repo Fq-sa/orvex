@@ -24,11 +24,9 @@ Orvex is a zero-copy C++20/C11 tensor compiler, multi-backend compute runtime, a
 
 ## Technical Overview
 
-<p align="center">
-  <img src="assets/orvex_story_1.png" width="31%" />
-  <img src="assets/orvex_story_2.png" width="31%" />
-  <img src="assets/orvex_story_3.png" width="31%" />
-</p>
+| 1. Architecture | 2. Benchmarks & RAM | 3. Loss Curve & Verification |
+| :---: | :---: | :---: |
+| ![Orvex Architecture](assets/orvex_story_1.png) | ![Orvex Benchmarks](assets/orvex_story_2.png) | ![Orvex Loss & Verification](assets/orvex_story_3.png) |
 
 ## Build & Usage
 
