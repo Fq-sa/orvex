@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "orvex"
-version = "1.0.0"
+version = "1"
 description = "Orvex — Zero-Copy C++20 Tensor Compiler, Causal FlashAttention & Training Runtime"
 readme = "README.md"
 license = {text = "Apache-2.0"}

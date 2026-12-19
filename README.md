@@ -1,4 +1,4 @@
-# Orvex
+# Orvex 1
 
 Orvex is a zero-copy C++20/C11 tensor compiler, multi-backend GPU execution runtime, and causal Transformer training engine designed as a lightweight, vendor-agnostic alternative to PyTorch, Triton, and proprietary CUDA stacks.
 
@@ -21,12 +21,12 @@ Orvex is a zero-copy C++20/C11 tensor compiler, multi-backend GPU execution runt
 | 503M LoRA Fine-Tuning (1024 tok) | **930 ms/step** (1.99 GB) | PyTorch MPS: 953 ms (4.29 GB) | **-54% RAM** |
 | 4.01B INT4 QLoRA (16 GB laptop) | **2.22 GB RAM** | PyTorch FP16/32: OOM (>14 GB) | **-82% RAM** |
 | 8-Op Deep Fused Megakernel (16.8M elems) | **3.15 ms** | PyTorch: 15.55 ms MPS / 28.9 ms CPU | **4.9x–9.2x faster** |
-| 300-Step Causal LM Loss (Orvex-SCNO vs AdamW) | **1.45** (Cosine LR) | AdamW: 2.26 (Cosine LR) | **2.25x lower PPL** |
+| 1,000-Step Causal LM Loss (Orvex-SCNO vs AdamW) | **0.10** (Cosine LR, 118 MB RAM) | AdamW: 0.53 (Cosine LR) | **5.2x lower loss** |
 | 40-Step GRPO RL (Group=4, KL=0.04) | **Reward 0.25 → 0.68** | Frozen Ref: 0.25 | **+168% reward** |
 
 ## Technical Overview
 
-| 1. Architecture | 2. Benchmarks & RAM | 3. 300-Step Loss & 14/14 Audit |
+| 1. Architecture | 2. Benchmarks & RAM | 3. 1,000-Step Loss & 14/14 Audit |
 | :---: | :---: | :---: |
 | ![Orvex Architecture](assets/orvex_story_1.png) | ![Orvex Benchmarks](assets/orvex_story_2.png) | ![Orvex Loss & Verification](assets/orvex_story_3.png) |
 
@@ -39,7 +39,7 @@ cmake --build build -j
 ./build/orvex-audit
 
 # Supervised Fine-Tuning / Continued Pre-Training (with RoPE + Cosine LR + Train/Val Split)
-./build/orvex-train --mode finetune --opt scno --lr 0.005 --steps 300 --warmup 20 --save model.orvex
+./build/orvex-train --mode finetune --opt scno --lr 0.004 --steps 1000 --warmup 50 --save model.orvex
 
 # Real GRPO Reinforcement Learning (Group Rollouts + Clipped Surrogate + KL Penalty)
 ./build/orvex-train --mode rl --opt scno --lr 0.008 --group-size 4 --kl-coef 0.04 --steps 40 --resume model.orvex
