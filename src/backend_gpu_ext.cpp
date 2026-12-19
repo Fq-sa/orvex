@@ -1,54 +1,407 @@
 #include "orvex/backends.hpp"
 #include <cstdio>
+#include <cstring>
 #include <dlfcn.h>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace orvex {
 
+static const char* kBuiltinGpuKernels = R"(
+extern "C" __global__ void orvex_gpu_gemm_f32(
+    const float* __restrict__ A,
+    const float* __restrict__ B,
+    float* __restrict__ C,
+    int M, int N, int K)
+{
+    __shared__ float As[16][16];
+    __shared__ float Bs[16][16];
+    int row = blockIdx.y * 16 + threadIdx.y;
+    int col = blockIdx.x * 16 + threadIdx.x;
+    float acc = 0.0f;
+    for (int t = 0; t < (K + 15) / 16; ++t) {
+        int ac = t * 16 + threadIdx.x;
+        int br = t * 16 + threadIdx.y;
+        As[threadIdx.y][threadIdx.x] = (row < M && ac < K) ? A[row * K + ac] : 0.0f;
+        Bs[threadIdx.y][threadIdx.x] = (br < K && col < N) ? B[br * N + col] : 0.0f;
+        __syncthreads();
+        for (int k = 0; k < 16; ++k) acc += As[threadIdx.y][k] * Bs[k][threadIdx.x];
+        __syncthreads();
+    }
+    if (row < M && col < N) C[row * N + col] = acc;
+}
+
+extern "C" __global__ void orvex_gpu_swiglu_f32(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    float* __restrict__ out,
+    unsigned int N)
+{
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    float g = gate[i];
+    out[i] = (g / (1.0f + expf(-g))) * up[i];
+}
+)";
+
 namespace cuda {
 
-static void* load_cuda_driver() {
-    static void* handle = dlopen("libcuda.so.1", RTLD_LAZY);
-    if (!handle) handle = dlopen("libcuda.so", RTLD_LAZY);
-    return handle;
+using CUresult = int;
+using CUdevice = int;
+using CUcontext = void*;
+using CUmodule = void*;
+using CUfunction = void*;
+using CUdeviceptr = unsigned long long;
+using nvrtcResult = int;
+using nvrtcProgram = void*;
+
+struct CudaRuntime {
+    bool probed = false;
+    bool ready = false;
+    void* libcuda = nullptr;
+    void* libnvrtc = nullptr;
+    CUdevice dev = 0;
+    CUcontext ctx = nullptr;
+    CUmodule builtin_mod = nullptr;
+    CUfunction fn_gemm = nullptr;
+    CUfunction fn_swiglu = nullptr;
+    char dev_name[128]{};
+    std::unordered_map<uint64_t, CUfunction> jit_cache;
+
+    CUresult (*cuInit)(unsigned int) = nullptr;
+    CUresult (*cuDeviceGet)(CUdevice*, int) = nullptr;
+    CUresult (*cuDeviceGetName)(char*, int, CUdevice) = nullptr;
+    CUresult (*cuCtxCreate)(CUcontext*, unsigned int, CUdevice) = nullptr;
+    CUresult (*cuCtxSynchronize)(void) = nullptr;
+    CUresult (*cuMemAlloc)(CUdeviceptr*, size_t) = nullptr;
+    CUresult (*cuMemFree)(CUdeviceptr) = nullptr;
+    CUresult (*cuMemcpyHtoD)(CUdeviceptr, const void*, size_t) = nullptr;
+    CUresult (*cuMemcpyDtoH)(void*, CUdeviceptr, size_t) = nullptr;
+    CUresult (*cuModuleLoadData)(CUmodule*, const void*) = nullptr;
+    CUresult (*cuModuleGetFunction)(CUfunction*, CUmodule, const char*) = nullptr;
+    CUresult (*cuLaunchKernel)(CUfunction, unsigned int, unsigned int, unsigned int,
+                               unsigned int, unsigned int, unsigned int,
+                               unsigned int, void*, void**, void**) = nullptr;
+
+    nvrtcResult (*nvrtcCreateProgram)(nvrtcProgram*, const char*, const char*, int, const char* const*, const char* const*) = nullptr;
+    nvrtcResult (*nvrtcCompileProgram)(nvrtcProgram, int, const char* const*) = nullptr;
+    nvrtcResult (*nvrtcGetPTXSize)(nvrtcProgram, size_t*) = nullptr;
+    nvrtcResult (*nvrtcGetPTX)(nvrtcProgram, char*) = nullptr;
+    nvrtcResult (*nvrtcDestroyProgram)(nvrtcProgram*) = nullptr;
+};
+
+static CudaRuntime& rt() {
+    static CudaRuntime r;
+    return r;
 }
 
-bool is_available() {
-    void* h = load_cuda_driver();
-    if (!h) return false;
-    using cuInit_t = int (*)(unsigned int);
-    auto fn = reinterpret_cast<cuInit_t>(dlsym(h, "cuInit"));
-    return fn && (fn(0) == 0);
+static bool compile_ptx_module(const char* src, CUmodule& out_mod) {
+    auto& r = rt();
+    if (!r.nvrtcCreateProgram) return false;
+    nvrtcProgram prog = nullptr;
+    if (r.nvrtcCreateProgram(&prog, src, "orvex.cu", 0, nullptr, nullptr) != 0) return false;
+    const char* opts[] = {"--use_fast_math"};
+    if (r.nvrtcCompileProgram(prog, 1, opts) != 0) {
+        r.nvrtcDestroyProgram(&prog);
+        return false;
+    }
+    size_t ptx_sz = 0;
+    r.nvrtcGetPTXSize(prog, &ptx_sz);
+    std::vector<char> ptx(ptx_sz);
+    r.nvrtcGetPTX(prog, ptx.data());
+    r.nvrtcDestroyProgram(&prog);
+    return r.cuModuleLoadData(&out_mod, ptx.data()) == 0;
 }
+
+bool initialize() {
+    auto& r = rt();
+    if (r.probed) return r.ready;
+    r.probed = true;
+
+    r.libcuda = dlopen("libcuda.so.1", RTLD_LAZY);
+    if (!r.libcuda) r.libcuda = dlopen("libcuda.so", RTLD_LAZY);
+    if (!r.libcuda) return false;
+
+    r.cuInit = reinterpret_cast<decltype(r.cuInit)>(dlsym(r.libcuda, "cuInit"));
+    r.cuDeviceGet = reinterpret_cast<decltype(r.cuDeviceGet)>(dlsym(r.libcuda, "cuDeviceGet"));
+    r.cuDeviceGetName = reinterpret_cast<decltype(r.cuDeviceGetName)>(dlsym(r.libcuda, "cuDeviceGetName"));
+    r.cuCtxCreate = reinterpret_cast<decltype(r.cuCtxCreate)>(dlsym(r.libcuda, "cuCtxCreate_v2"));
+    if (!r.cuCtxCreate) r.cuCtxCreate = reinterpret_cast<decltype(r.cuCtxCreate)>(dlsym(r.libcuda, "cuCtxCreate"));
+    r.cuCtxSynchronize = reinterpret_cast<decltype(r.cuCtxSynchronize)>(dlsym(r.libcuda, "cuCtxSynchronize"));
+    r.cuMemAlloc = reinterpret_cast<decltype(r.cuMemAlloc)>(dlsym(r.libcuda, "cuMemAlloc_v2"));
+    r.cuMemFree = reinterpret_cast<decltype(r.cuMemFree)>(dlsym(r.libcuda, "cuMemFree_v2"));
+    r.cuMemcpyHtoD = reinterpret_cast<decltype(r.cuMemcpyHtoD)>(dlsym(r.libcuda, "cuMemcpyHtoD_v2"));
+    r.cuMemcpyDtoH = reinterpret_cast<decltype(r.cuMemcpyDtoH)>(dlsym(r.libcuda, "cuMemcpyDtoH_v2"));
+    r.cuModuleLoadData = reinterpret_cast<decltype(r.cuModuleLoadData)>(dlsym(r.libcuda, "cuModuleLoadData"));
+    r.cuModuleGetFunction = reinterpret_cast<decltype(r.cuModuleGetFunction)>(dlsym(r.libcuda, "cuModuleGetFunction"));
+    r.cuLaunchKernel = reinterpret_cast<decltype(r.cuLaunchKernel)>(dlsym(r.libcuda, "cuLaunchKernel"));
+
+    if (!r.cuInit || !r.cuDeviceGet || !r.cuCtxCreate || !r.cuMemAlloc || !r.cuLaunchKernel) return false;
+    if (r.cuInit(0) != 0) return false;
+    if (r.cuDeviceGet(&r.dev, 0) != 0) return false;
+    if (r.cuCtxCreate(&r.ctx, 0, r.dev) != 0) return false;
+    if (r.cuDeviceGetName) r.cuDeviceGetName(r.dev_name, sizeof(r.dev_name), r.dev);
+
+    r.libnvrtc = dlopen("libnvrtc.so", RTLD_LAZY);
+    if (!r.libnvrtc) r.libnvrtc = dlopen("libnvrtc.so.12", RTLD_LAZY);
+    if (r.libnvrtc) {
+        r.nvrtcCreateProgram = reinterpret_cast<decltype(r.nvrtcCreateProgram)>(dlsym(r.libnvrtc, "nvrtcCreateProgram"));
+        r.nvrtcCompileProgram = reinterpret_cast<decltype(r.nvrtcCompileProgram)>(dlsym(r.libnvrtc, "nvrtcCompileProgram"));
+        r.nvrtcGetPTXSize = reinterpret_cast<decltype(r.nvrtcGetPTXSize)>(dlsym(r.libnvrtc, "nvrtcGetPTXSize"));
+        r.nvrtcGetPTX = reinterpret_cast<decltype(r.nvrtcGetPTX)>(dlsym(r.libnvrtc, "nvrtcGetPTX"));
+        r.nvrtcDestroyProgram = reinterpret_cast<decltype(r.nvrtcDestroyProgram)>(dlsym(r.libnvrtc, "nvrtcDestroyProgram"));
+        if (compile_ptx_module(kBuiltinGpuKernels, r.builtin_mod)) {
+            r.cuModuleGetFunction(&r.fn_gemm, r.builtin_mod, "orvex_gpu_gemm_f32");
+            r.cuModuleGetFunction(&r.fn_swiglu, r.builtin_mod, "orvex_gpu_swiglu_f32");
+        }
+    }
+    r.ready = true;
+    return true;
+}
+
+bool is_available() { return initialize(); }
 
 orvx_device_info_t device_info() {
     orvx_device_info_t info{};
     info.backend = ORVX_BACKEND_CUDA;
-    if (is_available()) {
-        std::snprintf(info.name, sizeof(info.name), "NVIDIA CUDA Driver (Dynamic PTX)");
+    if (initialize()) {
+        std::snprintf(info.name, sizeof(info.name), "%s (CUDA NVRTC)", rt().dev_name[0] ? rt().dev_name : "NVIDIA GPU");
     }
     return info;
+}
+
+void* alloc_device(size_t bytes) {
+    if (!initialize()) return nullptr;
+    CUdeviceptr ptr = 0;
+    return (rt().cuMemAlloc(&ptr, bytes) == 0) ? reinterpret_cast<void*>(ptr) : nullptr;
+}
+
+void free_device(void* ptr) {
+    if (ptr && rt().ready) rt().cuMemFree(reinterpret_cast<CUdeviceptr>(ptr));
+}
+
+bool copy_h2d(void* dst_dev, const void* src_host, size_t bytes) {
+    return initialize() && rt().cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(dst_dev), src_host, bytes) == 0;
+}
+
+bool copy_d2h(void* dst_host, const void* src_dev, size_t bytes) {
+    return initialize() && rt().cuMemcpyDtoH(dst_host, reinterpret_cast<CUdeviceptr>(src_dev), bytes) == 0;
+}
+
+bool compile_and_launch_jit(const KernelCodegen::GeneratedKernel& kernel,
+                            const std::vector<void*>& dev_inputs,
+                            void* dev_output, uint32_t num_elements) {
+    if (!initialize()) return false;
+    auto& r = rt();
+    CUfunction fn = nullptr;
+    auto it = r.jit_cache.find(kernel.cache_key);
+    if (it != r.jit_cache.end()) {
+        fn = it->second;
+    } else {
+        CUmodule mod = nullptr;
+        if (!compile_ptx_module(kernel.source_code.c_str(), mod)) return false;
+        if (r.cuModuleGetFunction(&fn, mod, kernel.kernel_name.c_str()) != 0) return false;
+        r.jit_cache[kernel.cache_key] = fn;
+    }
+    std::vector<CUdeviceptr> ptrs;
+    ptrs.reserve(dev_inputs.size() + 1);
+    for (void* p : dev_inputs) ptrs.push_back(reinterpret_cast<CUdeviceptr>(p));
+    ptrs.push_back(reinterpret_cast<CUdeviceptr>(dev_output));
+    std::vector<void*> args;
+    for (auto& p : ptrs) args.push_back(&p);
+    args.push_back(&num_elements);
+    unsigned int grid = (num_elements + 255) / 256;
+    return r.cuLaunchKernel(fn, grid, 1, 1, 256, 1, 1, 0, nullptr, args.data(), nullptr) == 0;
+}
+
+bool matmul_f32(void* dA, void* dB, void* dC, int M, int N, int K) {
+    if (!initialize() || !rt().fn_gemm) return false;
+    CUdeviceptr a = reinterpret_cast<CUdeviceptr>(dA);
+    CUdeviceptr b = reinterpret_cast<CUdeviceptr>(dB);
+    CUdeviceptr c = reinterpret_cast<CUdeviceptr>(dC);
+    void* args[] = {&a, &b, &c, &M, &N, &K};
+    return rt().cuLaunchKernel(rt().fn_gemm, (N + 15) / 16, (M + 15) / 16, 1,
+                               16, 16, 1, 0, nullptr, args, nullptr) == 0;
+}
+
+bool fused_swiglu_f32(void* dGate, void* dUp, void* dOut, uint32_t n) {
+    if (!initialize() || !rt().fn_swiglu) return false;
+    CUdeviceptr g = reinterpret_cast<CUdeviceptr>(dGate);
+    CUdeviceptr u = reinterpret_cast<CUdeviceptr>(dUp);
+    CUdeviceptr o = reinterpret_cast<CUdeviceptr>(dOut);
+    void* args[] = {&g, &u, &o, &n};
+    return rt().cuLaunchKernel(rt().fn_swiglu, (n + 255) / 256, 1, 1,
+                               256, 1, 1, 0, nullptr, args, nullptr) == 0;
+}
+
+void sync() {
+    if (rt().ready && rt().cuCtxSynchronize) rt().cuCtxSynchronize();
 }
 
 }
 
 namespace hip {
 
-static void* load_hip_runtime() {
-    static void* handle = dlopen("libamdhip64.so", RTLD_LAZY);
-    return handle;
+using hipError_t = int;
+using hipModule_t = void*;
+using hipFunction_t = void*;
+using hiprtcResult = int;
+using hiprtcProgram = void*;
+
+struct HipRuntime {
+    bool probed = false;
+    bool ready = false;
+    void* libhip = nullptr;
+    void* libhiprtc = nullptr;
+    hipModule_t builtin_mod = nullptr;
+    hipFunction_t fn_gemm = nullptr;
+    hipFunction_t fn_swiglu = nullptr;
+    std::unordered_map<uint64_t, hipFunction_t> jit_cache;
+
+    hipError_t (*hipInit)(unsigned int) = nullptr;
+    hipError_t (*hipMalloc)(void**, size_t) = nullptr;
+    hipError_t (*hipFree)(void*) = nullptr;
+    hipError_t (*hipMemcpy)(void*, const void*, size_t, int) = nullptr;
+    hipError_t (*hipDeviceSynchronize)(void) = nullptr;
+    hipError_t (*hipModuleLoadData)(hipModule_t*, const void*) = nullptr;
+    hipError_t (*hipModuleGetFunction)(hipFunction_t*, hipModule_t, const char*) = nullptr;
+    hipError_t (*hipModuleLaunchKernel)(hipFunction_t, unsigned int, unsigned int, unsigned int,
+                                        unsigned int, unsigned int, unsigned int,
+                                        unsigned int, void*, void**, void**) = nullptr;
+
+    hiprtcResult (*hiprtcCreateProgram)(hiprtcProgram*, const char*, const char*, int, const char* const*, const char* const*) = nullptr;
+    hiprtcResult (*hiprtcCompileProgram)(hiprtcProgram, int, const char* const*) = nullptr;
+    hiprtcResult (*hiprtcGetCodeSize)(hiprtcProgram, size_t*) = nullptr;
+    hiprtcResult (*hiprtcGetCode)(hiprtcProgram, char*) = nullptr;
+    hiprtcResult (*hiprtcDestroyProgram)(hiprtcProgram*) = nullptr;
+};
+
+static HipRuntime& hrt() {
+    static HipRuntime r;
+    return r;
 }
 
-bool is_available() {
-    return load_hip_runtime() != nullptr;
+static bool compile_hip_module(const char* src, hipModule_t& out_mod) {
+    auto& r = hrt();
+    if (!r.hiprtcCreateProgram) return false;
+    hiprtcProgram prog = nullptr;
+    if (r.hiprtcCreateProgram(&prog, src, "orvex.hip", 0, nullptr, nullptr) != 0) return false;
+    if (r.hiprtcCompileProgram(prog, 0, nullptr) != 0) {
+        r.hiprtcDestroyProgram(&prog);
+        return false;
+    }
+    size_t sz = 0;
+    r.hiprtcGetCodeSize(prog, &sz);
+    std::vector<char> code(sz);
+    r.hiprtcGetCode(prog, code.data());
+    r.hiprtcDestroyProgram(&prog);
+    return r.hipModuleLoadData(&out_mod, code.data()) == 0;
 }
+
+bool initialize() {
+    auto& r = hrt();
+    if (r.probed) return r.ready;
+    r.probed = true;
+
+    r.libhip = dlopen("libamdhip64.so", RTLD_LAZY);
+    if (!r.libhip) return false;
+
+    r.hipInit = reinterpret_cast<decltype(r.hipInit)>(dlsym(r.libhip, "hipInit"));
+    r.hipMalloc = reinterpret_cast<decltype(r.hipMalloc)>(dlsym(r.libhip, "hipMalloc"));
+    r.hipFree = reinterpret_cast<decltype(r.hipFree)>(dlsym(r.libhip, "hipFree"));
+    r.hipMemcpy = reinterpret_cast<decltype(r.hipMemcpy)>(dlsym(r.libhip, "hipMemcpy"));
+    r.hipDeviceSynchronize = reinterpret_cast<decltype(r.hipDeviceSynchronize)>(dlsym(r.libhip, "hipDeviceSynchronize"));
+    r.hipModuleLoadData = reinterpret_cast<decltype(r.hipModuleLoadData)>(dlsym(r.libhip, "hipModuleLoadData"));
+    r.hipModuleGetFunction = reinterpret_cast<decltype(r.hipModuleGetFunction)>(dlsym(r.libhip, "hipModuleGetFunction"));
+    r.hipModuleLaunchKernel = reinterpret_cast<decltype(r.hipModuleLaunchKernel)>(dlsym(r.libhip, "hipModuleLaunchKernel"));
+
+    if (!r.hipMalloc || !r.hipMemcpy || !r.hipModuleLaunchKernel) return false;
+    if (r.hipInit && r.hipInit(0) != 0) return false;
+
+    r.libhiprtc = dlopen("libhiprtc.so", RTLD_LAZY);
+    if (r.libhiprtc) {
+        r.hiprtcCreateProgram = reinterpret_cast<decltype(r.hiprtcCreateProgram)>(dlsym(r.libhiprtc, "hiprtcCreateProgram"));
+        r.hiprtcCompileProgram = reinterpret_cast<decltype(r.hiprtcCompileProgram)>(dlsym(r.libhiprtc, "hiprtcCompileProgram"));
+        r.hiprtcGetCodeSize = reinterpret_cast<decltype(r.hiprtcGetCodeSize)>(dlsym(r.libhiprtc, "hiprtcGetCodeSize"));
+        r.hiprtcGetCode = reinterpret_cast<decltype(r.hiprtcGetCode)>(dlsym(r.libhiprtc, "hiprtcGetCode"));
+        r.hiprtcDestroyProgram = reinterpret_cast<decltype(r.hiprtcDestroyProgram)>(dlsym(r.libhiprtc, "hiprtcDestroyProgram"));
+        if (compile_hip_module(kBuiltinGpuKernels, r.builtin_mod)) {
+            r.hipModuleGetFunction(&r.fn_gemm, r.builtin_mod, "orvex_gpu_gemm_f32");
+            r.hipModuleGetFunction(&r.fn_swiglu, r.builtin_mod, "orvex_gpu_swiglu_f32");
+        }
+    }
+    r.ready = true;
+    return true;
+}
+
+bool is_available() { return initialize(); }
 
 orvx_device_info_t device_info() {
     orvx_device_info_t info{};
     info.backend = ORVX_BACKEND_HIP;
-    if (is_available()) {
-        std::snprintf(info.name, sizeof(info.name), "AMD ROCm HIP Runtime (Dynamic)");
-    }
+    if (initialize()) std::snprintf(info.name, sizeof(info.name), "AMD ROCm GPU (HIPRTC)");
     return info;
+}
+
+void* alloc_device(size_t bytes) {
+    if (!initialize()) return nullptr;
+    void* ptr = nullptr;
+    return (hrt().hipMalloc(&ptr, bytes) == 0) ? ptr : nullptr;
+}
+
+void free_device(void* ptr) {
+    if (ptr && hrt().ready) hrt().hipFree(ptr);
+}
+
+bool copy_h2d(void* dst_dev, const void* src_host, size_t bytes) {
+    return initialize() && hrt().hipMemcpy(dst_dev, src_host, bytes, 1) == 0;
+}
+
+bool copy_d2h(void* dst_host, const void* src_dev, size_t bytes) {
+    return initialize() && hrt().hipMemcpy(dst_host, src_dev, bytes, 2) == 0;
+}
+
+bool compile_and_launch_jit(const KernelCodegen::GeneratedKernel& kernel,
+                            const std::vector<void*>& dev_inputs,
+                            void* dev_output, uint32_t num_elements) {
+    if (!initialize()) return false;
+    auto& r = hrt();
+    hipFunction_t fn = nullptr;
+    auto it = r.jit_cache.find(kernel.cache_key);
+    if (it != r.jit_cache.end()) {
+        fn = it->second;
+    } else {
+        hipModule_t mod = nullptr;
+        if (!compile_hip_module(kernel.source_code.c_str(), mod)) return false;
+        if (r.hipModuleGetFunction(&fn, mod, kernel.kernel_name.c_str()) != 0) return false;
+        r.jit_cache[kernel.cache_key] = fn;
+    }
+    std::vector<void*> ptrs = dev_inputs;
+    ptrs.push_back(dev_output);
+    std::vector<void*> args;
+    for (auto& p : ptrs) args.push_back(&p);
+    args.push_back(&num_elements);
+    return r.hipModuleLaunchKernel(fn, (num_elements + 255) / 256, 1, 1,
+                                   256, 1, 1, 0, nullptr, args.data(), nullptr) == 0;
+}
+
+bool matmul_f32(void* dA, void* dB, void* dC, int M, int N, int K) {
+    if (!initialize() || !hrt().fn_gemm) return false;
+    void* args[] = {&dA, &dB, &dC, &M, &N, &K};
+    return hrt().hipModuleLaunchKernel(hrt().fn_gemm, (N + 15) / 16, (M + 15) / 16, 1,
+                                       16, 16, 1, 0, nullptr, args, nullptr) == 0;
+}
+
+bool fused_swiglu_f32(void* dGate, void* dUp, void* dOut, uint32_t n) {
+    if (!initialize() || !hrt().fn_swiglu) return false;
+    void* args[] = {&dGate, &dUp, &dOut, &n};
+    return hrt().hipModuleLaunchKernel(hrt().fn_swiglu, (n + 255) / 256, 1, 1,
+                                       256, 1, 1, 0, nullptr, args, nullptr) == 0;
+}
+
+void sync() {
+    if (hrt().ready && hrt().hipDeviceSynchronize) hrt().hipDeviceSynchronize();
 }
 
 }

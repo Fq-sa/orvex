@@ -193,6 +193,62 @@ int main() {
         check("E-Graph Live JIT MSL vs FP64", max_diff(out.data(), ref.data(), N), 1e-5);
     }
 
+    {
+        constexpr int S = 8, H = 4, D = 16, DM = H * D;
+        Tensor X = Tensor::randn({S, DM}, 70, 0.5f, true);
+        Tensor W = Tensor::randn({DM, 8}, 71, 0.3f, false);
+        std::vector<int32_t> tgt(S, 2);
+        RooflineRouter::set_policy(ORVX_BACKEND_CPU);
+        X.zero_grad();
+        Tensor rx = apply_rope(X, H);
+        Tensor lg = matmul(rx, W);
+        cross_entropy(lg, tgt).backward();
+
+        double eps = 1e-3, fd_err = 0.0;
+        auto eval = [&]() {
+            NoGradGuard ng;
+            Tensor r = apply_rope(X, H);
+            Tensor l = matmul(r, W);
+            float lv = 0.0f;
+            cpu::cross_entropy_f32(l.data(), tgt.data(), &lv, nullptr, S, 8);
+            return static_cast<double>(lv);
+        };
+        for (int i = 0; i < 16; ++i) {
+            float orig = X.data()[i];
+            X.data()[i] = orig + eps; double lp = eval();
+            X.data()[i] = orig - eps; double lm = eval();
+            X.data()[i] = orig;
+            fd_err = std::max(fd_err, std::fabs((lp - lm) / (2 * eps) - X.grad()[i]));
+        }
+        check("RoPE Backward vs Finite-Diff (Truth)", fd_err, 5e-4);
+    }
+
+    {
+        constexpr int R = 8, V = 16;
+        Tensor L = Tensor::randn({R, V}, 80, 0.7f, true);
+        std::vector<int32_t> act = {1, 3, 5, 7, 2, 4, 6, 8};
+        std::vector<float> old_lp(R, -2.5f), ref_lp(R, -2.7f), adv = {1.0f, -1.0f, 0.5f, -0.5f, 1.2f, -0.8f, 0.3f, -0.2f};
+        RooflineRouter::set_policy(ORVX_BACKEND_CPU);
+        L.zero_grad();
+        grpo_loss(L, old_lp, ref_lp, act, adv, 0.2f, 0.04f).backward();
+
+        double eps = 1e-3, fd_err = 0.0;
+        auto eval = [&]() {
+            float lv = 0.0f, klv = 0.0f;
+            cpu::grpo_loss_f32(L.data(), old_lp.data(), ref_lp.data(), act.data(), adv.data(),
+                               nullptr, &lv, &klv, R, V, 0.2f, 0.04f);
+            return static_cast<double>(lv);
+        };
+        for (int i = 0; i < 16; ++i) {
+            float orig = L.data()[i];
+            L.data()[i] = orig + eps; double lp = eval();
+            L.data()[i] = orig - eps; double lm = eval();
+            L.data()[i] = orig;
+            fd_err = std::max(fd_err, std::fabs((lp - lm) / (2 * eps) - L.grad()[i]));
+        }
+        check("GRPO Clipped+KL Backward vs Finite-Diff", fd_err, 5e-4);
+    }
+
     std::cout << "SUMMARY: " << g_passed << " PASSED, " << g_failed << " FAILED\n";
     return g_failed == 0 ? 0 : 1;
 }

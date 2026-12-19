@@ -34,9 +34,18 @@ void causal_attention_backward_f32(const float* Q, const float* K, const float* 
                                    const float* dO, float* dQ, float* dK, float* dV,
                                    int seq_len, int num_heads, int head_dim);
 
+void apply_rope_f32(float* x, int seq_len, int num_heads, int head_dim, float theta = 10000.0f);
+void apply_rope_backward_f32(float* dx, int seq_len, int num_heads, int head_dim, float theta = 10000.0f);
+
 void cross_entropy_f32(const float* logits, const int32_t* targets,
                        float* loss_out, float* dlogits,
                        int rows, int vocab_size);
+
+void grpo_loss_f32(const float* policy_logits, const float* old_logprobs,
+                   const float* ref_logprobs, const int32_t* actions,
+                   const float* advantages, float* dlogits,
+                   float* out_loss, float* out_kl,
+                   int rows, int vocab_size, float clip_eps, float kl_coef);
 
 void add_f32(const float* a, const float* b, float* out, size_t n);
 void add_inplace_f32(float* dst, const float* src, size_t n);
@@ -121,13 +130,35 @@ void sync();
 }
 
 namespace cuda {
+bool initialize();
 bool is_available();
 orvx_device_info_t device_info();
+void* alloc_device(size_t bytes);
+void free_device(void* ptr);
+bool copy_h2d(void* dst_dev, const void* src_host, size_t bytes);
+bool copy_d2h(void* dst_host, const void* src_dev, size_t bytes);
+bool compile_and_launch_jit(const KernelCodegen::GeneratedKernel& kernel,
+                            const std::vector<void*>& dev_inputs,
+                            void* dev_output, uint32_t num_elements);
+bool matmul_f32(void* dA, void* dB, void* dC, int M, int N, int K);
+bool fused_swiglu_f32(void* dGate, void* dUp, void* dOut, uint32_t n);
+void sync();
 }
 
 namespace hip {
+bool initialize();
 bool is_available();
 orvx_device_info_t device_info();
+void* alloc_device(size_t bytes);
+void free_device(void* ptr);
+bool copy_h2d(void* dst_dev, const void* src_host, size_t bytes);
+bool copy_d2h(void* dst_host, const void* src_dev, size_t bytes);
+bool compile_and_launch_jit(const KernelCodegen::GeneratedKernel& kernel,
+                            const std::vector<void*>& dev_inputs,
+                            void* dev_output, uint32_t num_elements);
+bool matmul_f32(void* dA, void* dB, void* dC, int M, int N, int K);
+bool fused_swiglu_f32(void* dGate, void* dUp, void* dOut, uint32_t n);
+void sync();
 }
 
 class RooflineRouter {

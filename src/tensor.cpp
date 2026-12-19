@@ -226,6 +226,63 @@ Tensor fused_swiglu(const Tensor& gate, const Tensor& up) {
     return out;
 }
 
+Tensor apply_rope(const Tensor& x, int num_heads, float theta) {
+    const int seq_len = static_cast<int>(x.shape()[0]);
+    const int d_model = static_cast<int>(x.shape()[1]);
+    const int head_dim = d_model / num_heads;
+    bool req = is_grad_enabled() && x.requires_grad();
+    Tensor out = Tensor::empty(x.shape(), req, false);
+    std::memcpy(out.data(), x.data(), x.numel() * sizeof(float));
+    cpu::apply_rope_f32(out.data(), seq_len, num_heads, head_dim, theta);
+    if (req) {
+        auto x_impl = x.impl();
+        auto o_impl = out.impl();
+        o_impl->parents = {x_impl};
+        o_impl->backward_fn = [x_impl, o_impl, seq_len, num_heads, head_dim, theta]() {
+            x_impl->ensure_grad();
+            auto tmp = scratch_arena().allocate(o_impl->numel * sizeof(float));
+            std::memcpy(tmp.host_ptr, o_impl->grad_ptr(), o_impl->numel * sizeof(float));
+            cpu::apply_rope_backward_f32(static_cast<float*>(tmp.host_ptr), seq_len, num_heads, head_dim, theta);
+            cpu::add_inplace_f32(x_impl->grad_ptr(), static_cast<const float*>(tmp.host_ptr), x_impl->numel);
+        };
+    }
+    return out;
+}
+
+Tensor grpo_loss(const Tensor& policy_logits, const std::vector<float>& old_logprobs,
+                 const std::vector<float>& ref_logprobs, const std::vector<int32_t>& actions,
+                 const std::vector<float>& advantages, float clip_eps, float kl_coef,
+                 float* out_loss, float* out_kl) {
+    const int rows = static_cast<int>(policy_logits.shape()[0]);
+    const int vocab = static_cast<int>(policy_logits.shape()[1]);
+    bool req = is_grad_enabled() && policy_logits.requires_grad();
+    Tensor loss = Tensor::empty({1}, req, false);
+    orvx_buffer_t dlogits_buf{};
+    if (req) {
+        dlogits_buf = scratch_arena().allocate(policy_logits.numel() * sizeof(float));
+        std::memset(dlogits_buf.host_ptr, 0, policy_logits.numel() * sizeof(float));
+    }
+    float lv = 0.0f, klv = 0.0f;
+    cpu::grpo_loss_f32(policy_logits.data(), old_logprobs.data(), ref_logprobs.data(),
+                       actions.data(), advantages.data(),
+                       req ? static_cast<float*>(dlogits_buf.host_ptr) : nullptr,
+                       &lv, &klv, rows, vocab, clip_eps, kl_coef);
+    loss.data()[0] = lv;
+    if (out_loss) *out_loss = lv;
+    if (out_kl) *out_kl = klv;
+
+    if (req) {
+        auto l_impl = policy_logits.impl();
+        auto o_impl = loss.impl();
+        o_impl->parents = {l_impl};
+        o_impl->backward_fn = [l_impl, dlogits_buf]() {
+            l_impl->ensure_grad();
+            cpu::add_inplace_f32(l_impl->grad_ptr(), static_cast<const float*>(dlogits_buf.host_ptr), l_impl->numel);
+        };
+    }
+    return loss;
+}
+
 Tensor causal_attention(const Tensor& Q, const Tensor& K, const Tensor& V, int num_heads) {
     const int seq_len = static_cast<int>(Q.shape()[0]);
     const int d_model = static_cast<int>(Q.shape()[1]);

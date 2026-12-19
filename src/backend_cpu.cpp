@@ -308,6 +308,106 @@ void cross_entropy_f32(const float* logits, const int32_t* targets,
     if (loss_out) *loss_out = static_cast<float>(total_loss / static_cast<double>(rows));
 }
 
+void apply_rope_f32(float* x, int seq_len, int num_heads, int head_dim, float theta) {
+    const int d_model = num_heads * head_dim;
+    const int half = head_dim / 2;
+    for (int pos = 0; pos < seq_len; ++pos) {
+        for (int h = 0; h < num_heads; ++h) {
+            float* ptr = x + static_cast<size_t>(pos) * d_model + h * head_dim;
+            for (int i = 0; i < half; ++i) {
+                float freq = std::pow(theta, -2.0f * static_cast<float>(i) / static_cast<float>(head_dim));
+                float angle = static_cast<float>(pos) * freq;
+                float cs = std::cos(angle);
+                float sn = std::sin(angle);
+                float x0 = ptr[i];
+                float x1 = ptr[i + half];
+                ptr[i]        = x0 * cs - x1 * sn;
+                ptr[i + half] = x0 * sn + x1 * cs;
+            }
+        }
+    }
+}
+
+void apply_rope_backward_f32(float* dx, int seq_len, int num_heads, int head_dim, float theta) {
+    const int d_model = num_heads * head_dim;
+    const int half = head_dim / 2;
+    for (int pos = 0; pos < seq_len; ++pos) {
+        for (int h = 0; h < num_heads; ++h) {
+            float* ptr = dx + static_cast<size_t>(pos) * d_model + h * head_dim;
+            for (int i = 0; i < half; ++i) {
+                float freq = std::pow(theta, -2.0f * static_cast<float>(i) / static_cast<float>(head_dim));
+                float angle = static_cast<float>(pos) * freq;
+                float cs = std::cos(angle);
+                float sn = std::sin(angle);
+                float g0 = ptr[i];
+                float g1 = ptr[i + half];
+                ptr[i]        =  g0 * cs + g1 * sn;
+                ptr[i + half] = -g0 * sn + g1 * cs;
+            }
+        }
+    }
+}
+
+void grpo_loss_f32(const float* policy_logits, const float* old_logprobs,
+                   const float* ref_logprobs, const int32_t* actions,
+                   const float* advantages, float* dlogits,
+                   float* out_loss, float* out_kl,
+                   int rows, int vocab_size, float clip_eps, float kl_coef) {
+    double tot_loss = 0.0;
+    double tot_kl = 0.0;
+    const double inv_rows = 1.0 / static_cast<double>(rows);
+
+    for (int r = 0; r < rows; ++r) {
+        const float* row = policy_logits + static_cast<size_t>(r) * vocab_size;
+        float max_v = row[0];
+        for (int v = 1; v < vocab_size; ++v) {
+            if (row[v] > max_v) max_v = row[v];
+        }
+        double sum_exp = 0.0;
+        for (int v = 0; v < vocab_size; ++v) {
+            sum_exp += std::exp(static_cast<double>(row[v] - max_v));
+        }
+        double log_z = static_cast<double>(max_v) + std::log(sum_exp);
+        int a = actions[r];
+        double logp = static_cast<double>(row[a]) - log_z;
+        double old_lp = static_cast<double>(old_logprobs[r]);
+        double ref_lp = static_cast<double>(ref_logprobs[r]);
+        double adv = static_cast<double>(advantages[r]);
+
+        double ratio = std::exp(std::clamp(logp - old_lp, -10.0, 10.0));
+        double clipped = std::clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps);
+        double surr1 = ratio * adv;
+        double surr2 = clipped * adv;
+        bool use_unclipped = (surr1 <= surr2);
+        double pg_loss = -(use_unclipped ? surr1 : surr2);
+
+        double delta_ref = std::clamp(ref_lp - logp, -10.0, 10.0);
+        double exp_delta = std::exp(delta_ref);
+        double kl = exp_delta - delta_ref - 1.0;
+
+        tot_loss += pg_loss + kl_coef * kl;
+        tot_kl += kl;
+
+        if (dlogits) {
+            double d_loss_d_logp = 0.0;
+            if (use_unclipped) {
+                d_loss_d_logp += -ratio * adv;
+            }
+            d_loss_d_logp += kl_coef * (1.0 - exp_delta);
+            double coeff = d_loss_d_logp * inv_rows;
+            double inv_sum = 1.0 / sum_exp;
+            float* drow = dlogits + static_cast<size_t>(r) * vocab_size;
+            for (int v = 0; v < vocab_size; ++v) {
+                double p = std::exp(static_cast<double>(row[v] - max_v)) * inv_sum;
+                double d_logp_d_z = (v == a ? 1.0 : 0.0) - p;
+                drow[v] += static_cast<float>(coeff * d_logp_d_z);
+            }
+        }
+    }
+    if (out_loss) *out_loss = static_cast<float>(tot_loss * inv_rows);
+    if (out_kl) *out_kl = static_cast<float>(tot_kl * inv_rows);
+}
+
 void add_f32(const float* a, const float* b, float* out, size_t n) {
     for (size_t i = 0; i < n; ++i) out[i] = a[i] + b[i];
 }

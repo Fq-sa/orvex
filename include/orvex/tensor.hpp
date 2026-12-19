@@ -79,8 +79,13 @@ bool is_grad_enabled();
 Tensor matmul(const Tensor& A, const Tensor& B);
 Tensor rms_norm(const Tensor& x, const Tensor& weight, float eps = 1e-6f);
 Tensor fused_swiglu(const Tensor& gate, const Tensor& up);
+Tensor apply_rope(const Tensor& x, int num_heads, float theta = 10000.0f);
 Tensor causal_attention(const Tensor& Q, const Tensor& K, const Tensor& V, int num_heads);
 Tensor cross_entropy(const Tensor& logits, const std::vector<int32_t>& targets, float* scalar_loss_out = nullptr);
+Tensor grpo_loss(const Tensor& policy_logits, const std::vector<float>& old_logprobs,
+                 const std::vector<float>& ref_logprobs, const std::vector<int32_t>& actions,
+                 const std::vector<float>& advantages, float clip_eps = 0.2f, float kl_coef = 0.04f,
+                 float* out_loss = nullptr, float* out_kl = nullptr);
 Tensor add(const Tensor& a, const Tensor& b);
 
 class FusedAdamW {
@@ -91,6 +96,7 @@ public:
 
     void step();
     void zero_grad();
+    void set_lr(float lr) { lr_ = lr; }
 
 private:
     std::vector<Tensor> params_;
@@ -109,6 +115,7 @@ public:
 
     void step();
     void zero_grad();
+    void set_lr(float lr) { lr_ = lr; }
 
 private:
     std::vector<Tensor> params_;
