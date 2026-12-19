@@ -1,3 +1,19 @@
+---
+license: apache-2.0
+language:
+  - en
+tags:
+  - cpp
+  - metal
+  - cuda
+  - rocm
+  - flash-attention
+  - grpo
+  - int4
+  - tensor-compiler
+  - llm-training
+---
+
 # Orvex 1
 
 Orvex is a zero-copy C++20/C11 tensor compiler, multi-backend GPU execution runtime, and causal Transformer training engine designed as a lightweight, vendor-agnostic alternative to PyTorch, Triton, and proprietary CUDA stacks.
