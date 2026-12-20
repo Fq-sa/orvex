@@ -4,9 +4,12 @@
 #include "orvex/distributed.hpp"
 #include "orvex/graph.hpp"
 #include "orvex/hf_loader.hpp"
+#include "orvex/hf_model.hpp"
 #include "orvex/io.hpp"
 #include "orvex/tensor.hpp"
 #include "orvex/vision.hpp"
+#include <filesystem>
+#include <fstream>
 
 #include <cmath>
 #include <cstdint>
@@ -673,6 +676,248 @@ int main() {
         expect("C ABI cross_entropy_f32", orvex_cross_entropy_f32(c, tgts, &loss, 4, 4) == ORVX_OK && std::isfinite(loss));
         char ksrc[4096] = {0};
         expect("C ABI emit_kernel CUDA", orvex_emit_kernel(ORVX_BACKEND_CUDA, ksrc, sizeof(ksrc)) == ORVX_OK && std::strlen(ksrc) > 50);
+    }
+
+    if (has_metal) {
+        struct ConvCase { int N, Ci, H, W, Co, KH, KW, S, P; bool bias; };
+        std::vector<ConvCase> mcases = {
+            {1, 1, 5, 5, 2, 3, 3, 1, 0, true},
+            {2, 3, 7, 5, 4, 3, 3, 1, 1, true},
+            {1, 2, 8, 6, 3, 3, 3, 2, 1, false},
+            {2, 4, 9, 9, 2, 5, 5, 2, 2, true},
+            {1, 3, 6, 6, 5, 1, 1, 1, 0, false},
+            {2, 2, 5, 7, 3, 3, 1, 1, 0, true}
+        };
+        for (size_t idx = 0; idx < mcases.size(); ++idx) {
+            auto c = mcases[idx];
+            auto cp = scratch_arena().save();
+            Tensor X = Tensor::randn({c.N, c.Ci, c.H, c.W}, 2100 + idx, 0.4f, true);
+            Tensor W = Tensor::randn({c.Co, c.Ci, c.KH, c.KW}, 2110 + idx, 0.3f, true);
+            Tensor B = c.bias ? Tensor::randn({c.Co}, 2120 + idx, 0.2f, true) : Tensor{};
+
+            RooflineRouter::set_policy(ORVX_BACKEND_CPU);
+            X.zero_grad(); W.zero_grad(); if (c.bias) B.zero_grad();
+            Tensor yc = nn::conv2d(X, W, B, c.S, c.P);
+            yc.impl()->ensure_grad();
+            for (size_t i = 0; i < yc.numel(); ++i) yc.grad()[i] = yc.data()[i];
+            yc.backward();
+            std::vector<float> y_ref(yc.data(), yc.data() + yc.numel());
+            std::vector<float> dx_ref(X.grad(), X.grad() + X.numel());
+            std::vector<float> dw_ref(W.grad(), W.grad() + W.numel());
+            std::vector<float> db_ref;
+            if (c.bias) db_ref.assign(B.grad(), B.grad() + B.numel());
+
+            RooflineRouter::set_policy(ORVX_BACKEND_METAL);
+            X.zero_grad(); W.zero_grad(); if (c.bias) B.zero_grad();
+            metal::begin_graph();
+            Tensor ym = nn::conv2d(X, W, B, c.S, c.P);
+            metal::end_graph_and_sync();
+            ym.impl()->ensure_grad();
+            for (size_t i = 0; i < ym.numel(); ++i) ym.grad()[i] = ym.data()[i];
+            metal::begin_graph();
+            ym.backward();
+            metal::end_graph_and_sync();
+
+            expect("Metal Conv2D Fwd " + std::to_string(idx), max_abs_diff(ym.data(), y_ref.data(), ym.numel()) < 1e-4);
+            expect("Metal Conv2D dX " + std::to_string(idx), max_abs_diff(X.grad(), dx_ref.data(), X.numel()) < 2e-4);
+            expect("Metal Conv2D dW " + std::to_string(idx), max_abs_diff(W.grad(), dw_ref.data(), W.numel()) < 2e-4);
+            if (c.bias) expect("Metal Conv2D dB " + std::to_string(idx), max_abs_diff(B.grad(), db_ref.data(), B.numel()) < 2e-4);
+            scratch_arena().restore(cp);
+        }
+    }
+
+    {
+        int port_base = 29800;
+        for (int W : {2, 3, 4}) {
+            for (size_t shard : {1, 7, 64}) {
+                std::vector<std::vector<float>> locals(W, std::vector<float>(shard));
+                std::vector<float> exp_full(W * shard);
+                for (int r = 0; r < W; ++r) {
+                    for (size_t i = 0; i < shard; ++i) {
+                        locals[r][i] = static_cast<float>(r * 100 + i) * 0.25f;
+                        exp_full[r * shard + i] = locals[r][i];
+                    }
+                }
+                std::vector<double> ag_errs(W, 1e9), rs_errs(W, 1e9);
+                std::vector<std::thread> ths;
+                for (int r = 0; r < W; ++r) {
+                    ths.emplace_back([&, r]() {
+                        dist::ProcessGroup pg;
+                        if (!pg.init(r, W, "127.0.0.1", port_base)) return;
+                        std::vector<float> full(W * shard, 0.0f);
+                        if (!pg.all_gather(locals[r].data(), full.data(), shard)) return;
+                        ag_errs[r] = max_abs_diff(full.data(), exp_full.data(), W * shard);
+
+                        std::vector<float> rs_in(W * shard);
+                        for (size_t i = 0; i < W * shard; ++i) rs_in[i] = static_cast<float>(r + 1) * 0.5f + static_cast<float>(i % 7);
+                        std::vector<float> rs_out(shard, 0.0f);
+                        if (!pg.reduce_scatter_avg(rs_in.data(), rs_out.data(), shard)) return;
+                        double mx = 0.0;
+                        float avg_r = static_cast<float>(W + 1) * 0.25f;
+                        for (size_t i = 0; i < shard; ++i) {
+                            float exp_v = avg_r + static_cast<float>((r * shard + i) % 7);
+                            mx = std::max(mx, std::fabs(static_cast<double>(rs_out[i]) - exp_v));
+                        }
+                        rs_errs[r] = mx;
+                        pg.shutdown();
+                    });
+                }
+                for (auto& t : ths) t.join();
+                double mag = 0.0, mrs = 0.0;
+                for (int r = 0; r < W; ++r) { mag = std::max(mag, ag_errs[r]); mrs = std::max(mrs, rs_errs[r]); }
+                expect("TCP AllGather W=" + std::to_string(W) + " S=" + std::to_string(shard), mag < 1e-5);
+                expect("TCP ReduceScatterAvg W=" + std::to_string(W) + " S=" + std::to_string(shard), mrs < 1e-4);
+                port_base += W + 2;
+            }
+        }
+    }
+
+    {
+        int port_base = 29900;
+        const int W = 4;
+        const size_t N = 256;
+        std::vector<float> init_w(N), grad_w(N);
+        for (size_t i = 0; i < N; ++i) {
+            init_w[i] = std::sin(static_cast<float>(i) * 0.1f);
+            grad_w[i] = std::cos(static_cast<float>(i) * 0.07f) * 0.2f;
+        }
+        std::vector<float> ref_w = init_w;
+        std::vector<float> ref_m(N, 0.0f), ref_v(N, 0.0f);
+        for (int s = 1; s <= 5; ++s) {
+            float bc1 = 1.0f - std::pow(0.9f, static_cast<float>(s));
+            float bc2 = 1.0f - std::pow(0.999f, static_cast<float>(s));
+            for (size_t i = 0; i < N; ++i) {
+                ref_m[i] = 0.9f * ref_m[i] + 0.1f * grad_w[i];
+                ref_v[i] = 0.999f * ref_v[i] + 0.001f * grad_w[i] * grad_w[i];
+                ref_w[i] = ref_w[i] * (1.0f - 0.01f * 0.01f) - 0.01f * (ref_m[i] / bc1) / (std::sqrt(ref_v[i] / bc2) + 1e-8f);
+            }
+        }
+        std::vector<double> fsdp_errs(W, 1e9);
+        std::vector<int> shard_ok(W, 0);
+        std::vector<std::thread> ths;
+        for (int r = 0; r < W; ++r) {
+            ths.emplace_back([&, r]() {
+                dist::ProcessGroup pg;
+                if (!pg.init(r, W, "127.0.0.1", port_base)) return;
+                dist::FSDPZeRO3 fsdp(pg, 0.01f, 0.9f, 0.999f, 1e-8f, 0.01f);
+                size_t pid = fsdp.register_param({16, 16}, init_w.data());
+                shard_ok[r] = (fsdp.total_local_params() * W == fsdp.total_full_params()) ? 1 : 0;
+                for (int s = 0; s < 5; ++s) {
+                    if (!fsdp.reduce_scatter_and_step(pid, grad_w.data())) return;
+                }
+                std::vector<float> gathered(N, 0.0f);
+                if (!fsdp.gather_param(pid, gathered.data())) return;
+                fsdp_errs[r] = max_abs_diff(gathered.data(), ref_w.data(), N);
+                pg.shutdown();
+            });
+        }
+        for (auto& t : ths) t.join();
+        for (int r = 0; r < W; ++r) {
+            expect("FSDP ZeRO-3 1/W memory sharding rank " + std::to_string(r), shard_ok[r]);
+            expect("FSDP ZeRO-3 5-step parity rank " + std::to_string(r), fsdp_errs[r] < 1e-4);
+        }
+    }
+
+    {
+        int port_base = 29930;
+        for (int W : {2, 4}) {
+            const int B = 4, D = 16, H = 32;
+            std::vector<float> X(B * D), W1(D * H), W2(H * D), tmp(B * H), Y_ref(B * D);
+            for (size_t i = 0; i < X.size(); ++i) X[i] = std::sin(static_cast<float>(i) * 0.3f);
+            for (size_t i = 0; i < W1.size(); ++i) W1[i] = std::cos(static_cast<float>(i) * 0.2f) * 0.3f;
+            for (size_t i = 0; i < W2.size(); ++i) W2[i] = std::sin(static_cast<float>(i) * 0.17f) * 0.3f;
+            cpu::matmul_f32(X.data(), W1.data(), tmp.data(), B, H, D);
+            cpu::matmul_f32(tmp.data(), W2.data(), Y_ref.data(), B, D, H);
+
+            std::vector<double> tp_errs(W, 1e9);
+            std::vector<std::thread> ths;
+            for (int r = 0; r < W; ++r) {
+                ths.emplace_back([&, r]() {
+                    dist::ProcessGroup pg;
+                    if (!pg.init(r, W, "127.0.0.1", port_base)) return;
+                    dist::ColumnParallelLinear col(pg, D, H, W1.data());
+                    dist::RowParallelLinear row(pg, H, D, W2.data());
+                    std::vector<float> h_loc(B * col.local_out_dim());
+                    std::vector<float> y_out(B * D);
+                    col.forward(X.data(), h_loc.data(), B);
+                    if (!row.forward(h_loc.data(), y_out.data(), B)) return;
+                    tp_errs[r] = max_abs_diff(y_out.data(), Y_ref.data(), B * D);
+                    pg.shutdown();
+                });
+            }
+            for (auto& t : ths) t.join();
+            double mx = 0.0;
+            for (double e : tp_errs) mx = std::max(mx, e);
+            expect("TensorParallel Col+Row MLP W=" + std::to_string(W), mx < 1e-4);
+            port_base += W + 2;
+        }
+    }
+
+    {
+        RooflineRouter::set_policy(ORVX_BACKEND_CPU);
+        std::string hdir = "/tmp/orvex_hf_e2e_test";
+        std::filesystem::create_directories(hdir);
+        {
+            std::ofstream cf(hdir + "/config.json");
+            cf << R"({"model_type":"qwen2","hidden_size":32,"intermediate_size":64,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"vocab_size":32,"rms_norm_eps":1e-6,"rope_theta":10000.0})";
+        }
+        std::unordered_map<std::string, Tensor> ws;
+        ws["model.embed_tokens.weight"] = Tensor::randn({32, 32}, 3001, 0.08f, false, true);
+        ws["model.norm.weight"] = Tensor::ones({32}, false, true);
+        ws["lm_head.weight"] = Tensor::randn({32, 32}, 3002, 0.08f, false, true);
+        for (int l = 0; l < 2; ++l) {
+            std::string p = "model.layers." + std::to_string(l) + ".";
+            ws[p + "input_layernorm.weight"] = Tensor::ones({32}, false, true);
+            ws[p + "post_attention_layernorm.weight"] = Tensor::ones({32}, false, true);
+            ws[p + "self_attn.q_proj.weight"] = Tensor::randn({32, 32}, 3010 + l * 10, 0.08f, false, true);
+            ws[p + "self_attn.k_proj.weight"] = Tensor::randn({16, 32}, 3011 + l * 10, 0.08f, false, true);
+            ws[p + "self_attn.v_proj.weight"] = Tensor::randn({16, 32}, 3012 + l * 10, 0.08f, false, true);
+            ws[p + "self_attn.o_proj.weight"] = Tensor::randn({32, 32}, 3013 + l * 10, 0.08f, false, true);
+            ws[p + "mlp.gate_proj.weight"] = Tensor::randn({64, 32}, 3014 + l * 10, 0.08f, false, true);
+            ws[p + "mlp.up_proj.weight"] = Tensor::randn({64, 32}, 3015 + l * 10, 0.08f, false, true);
+            ws[p + "mlp.down_proj.weight"] = Tensor::randn({32, 64}, 3016 + l * 10, 0.08f, false, true);
+        }
+        expect("HF E2E export safetensors", io::save_safetensors(hdir + "/model.safetensors", ws));
+
+        hf::TransformerLM lm;
+        expect("HF E2E load_from_hf_dir (GQA 4:2)", lm.load_from_hf_dir(hdir));
+        auto gen_greedy = lm.generate({1, 2, 3}, 6, 0.0f);
+        expect("HF E2E greedy generate length", gen_greedy.size() == 9);
+        auto gen_sample = lm.generate({1, 2, 3}, 6, 0.8f, 8, 99);
+        expect("HF E2E top-k sample generate length", gen_sample.size() == 9);
+
+        lm.inject_lora(4, 8.0f, 77);
+        auto lparams = lm.lora_parameters();
+        expect("HF E2E LoRA injected 12 tensors", lparams.size() == 12);
+        OrvexSCNO opt(lparams, 0.02f);
+        std::vector<int32_t> inp = {1, 2, 3, 4, 5, 6};
+        std::vector<int32_t> tgt = {2, 3, 4, 5, 6, 7};
+        float l0 = 0.0f, l_end = 0.0f;
+        for (int s = 0; s < 30; ++s) {
+            auto cp = scratch_arena().save();
+            opt.zero_grad();
+            float lv = 0.0f;
+            Tensor logits = lm.forward_logits(inp);
+            cross_entropy(logits, tgt, &lv).backward();
+            opt.step();
+            if (s == 0) l0 = lv;
+            l_end = lv;
+            scratch_arena().restore(cp);
+        }
+        expect("HF E2E LoRA fine-tuning loss drop", std::isfinite(l_end) && l_end < l0 * 0.5f);
+
+        std::string lpath = hdir + "/lora.safetensors";
+        expect("HF E2E save_lora", lm.save_lora(lpath));
+        hf::TransformerLM lm2;
+        expect("HF E2E reload base", lm2.load_from_hf_dir(hdir));
+        lm2.inject_lora(4, 8.0f, 123);
+        expect("HF E2E load_lora", lm2.load_lora(lpath));
+        NoGradGuard ng;
+        auto cp = scratch_arena().save();
+        Tensor lg1 = lm.forward_logits(inp);
+        Tensor lg2 = lm2.forward_logits(inp);
+        expect("HF E2E LoRA reload bit-exact logits", max_abs_diff(lg1.data(), lg2.data(), lg1.numel()) == 0.0);
+        scratch_arena().restore(cp);
     }
 
     std::cout << "====================================================================\n";

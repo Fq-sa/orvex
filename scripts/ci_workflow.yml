@@ -1,0 +1,36 @@
+name: Orvex CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Python deps
+        run: python -m pip install --upgrade pip numpy setuptools wheel
+      - name: Configure and Build C++
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+      - name: Run C++ Audits and Stress Suite
+        run: |
+          ./build/orvex-audit
+          ./build/orvex-ecosystem-audit
+          ./build/orvex-stress-300
+      - name: Build Python Package and Verify
+        run: |
+          pip install --no-build-isolation --no-deps .
+          python -c "import orvex; from orvex.autograd import Tensor, OrvexSCNO; print(orvex.device_name())"

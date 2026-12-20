@@ -68,21 +68,33 @@ Tensor conv2d(const Tensor& input, const Tensor& weight, const Tensor& bias,
     bool req = is_grad_enabled() && (input.requires_grad() || weight.requires_grad() || (has_bias && bias.requires_grad()));
     Tensor out = Tensor::empty({N, C_out, OH, OW}, req, false);
 
-    const int K = C_in * KH * KW;
-    const int P = OH * OW;
-    std::vector<float> col(static_cast<size_t>(K) * P);
-
-    for (int n = 0; n < N; ++n) {
-        const float* x_n = input.data() + static_cast<size_t>(n) * C_in * H * W;
-        float* y_n = out.data() + static_cast<size_t>(n) * C_out * P;
-        im2col_f32(x_n, C_in, H, W, KH, KW, stride, padding, OH, OW, col.data());
-        cpu::matmul_f32(weight.data(), col.data(), y_n, C_out, P, K, false, false, 1.0f, 0.0f);
+    bool use_gpu = metal::in_graph() || (RooflineRouter::get_policy() == ORVX_BACKEND_METAL && metal::is_available());
+    if (use_gpu) {
+        orvx_buffer_t b_buf{};
+        const orvx_buffer_t* b_ptr = nullptr;
         if (has_bias) {
-            const float* bp = bias.data();
-            for (int c = 0; c < C_out; ++c) {
-                float bv = bp[c];
-                float* yc = y_n + static_cast<size_t>(c) * P;
-                for (int p = 0; p < P; ++p) yc[p] += bv;
+            b_buf = bias.buffer();
+            b_ptr = &b_buf;
+        }
+        metal::conv2d_f32(input.buffer(), weight.buffer(), b_ptr, out.buffer(),
+                          N, C_in, H, W, C_out, KH, KW, stride, padding);
+    } else {
+        const int K = C_in * KH * KW;
+        const int P = OH * OW;
+        std::vector<float> col(static_cast<size_t>(K) * P);
+
+        for (int n = 0; n < N; ++n) {
+            const float* x_n = input.data() + static_cast<size_t>(n) * C_in * H * W;
+            float* y_n = out.data() + static_cast<size_t>(n) * C_out * P;
+            im2col_f32(x_n, C_in, H, W, KH, KW, stride, padding, OH, OW, col.data());
+            cpu::matmul_f32(weight.data(), col.data(), y_n, C_out, P, K, false, false, 1.0f, 0.0f);
+            if (has_bias) {
+                const float* bp = bias.data();
+                for (int c = 0; c < C_out; ++c) {
+                    float bv = bp[c];
+                    float* yc = y_n + static_cast<size_t>(c) * P;
+                    for (int p = 0; p < P; ++p) yc[p] += bv;
+                }
             }
         }
     }
@@ -95,14 +107,25 @@ Tensor conv2d(const Tensor& input, const Tensor& weight, const Tensor& bias,
         o_impl->parents = {x_impl, w_impl};
         if (b_impl) o_impl->parents.push_back(b_impl);
         o_impl->backward_fn = [x_impl, w_impl, b_impl, o_impl, N, C_in, H, W, C_out, KH, KW, OH, OW, stride, padding]() {
+            if (x_impl->requires_grad) x_impl->ensure_grad();
+            if (w_impl->requires_grad) w_impl->ensure_grad();
+            if (b_impl && b_impl->requires_grad) b_impl->ensure_grad();
+
+            bool gpu_bwd = metal::in_graph() || (RooflineRouter::get_policy() == ORVX_BACKEND_METAL && metal::is_available());
+            if (gpu_bwd) {
+                const orvx_buffer_t* dx_p = x_impl->requires_grad ? &x_impl->grad : nullptr;
+                const orvx_buffer_t* dw_p = w_impl->requires_grad ? &w_impl->grad : nullptr;
+                const orvx_buffer_t* db_p = (b_impl && b_impl->requires_grad) ? &b_impl->grad : nullptr;
+                metal::conv2d_backward_f32(x_impl->data, w_impl->data, o_impl->grad,
+                                           dx_p, dw_p, db_p,
+                                           N, C_in, H, W, C_out, KH, KW, stride, padding);
+                return;
+            }
+
             const int K = C_in * KH * KW;
             const int P = OH * OW;
             std::vector<float> col_b(static_cast<size_t>(K) * P);
             std::vector<float> dcol(static_cast<size_t>(K) * P);
-
-            if (x_impl->requires_grad) x_impl->ensure_grad();
-            if (w_impl->requires_grad) w_impl->ensure_grad();
-            if (b_impl && b_impl->requires_grad) b_impl->ensure_grad();
 
             for (int n = 0; n < N; ++n) {
                 const float* x_n = x_impl->ptr() + static_cast<size_t>(n) * C_in * H * W;

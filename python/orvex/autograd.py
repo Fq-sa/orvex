@@ -75,6 +75,119 @@ class Tensor:
         out._backward = _bwd
         return out
 
+    def gelu(self):
+        from . import gelu as c_gelu
+        res = c_gelu(self.data)
+        out = Tensor(res, self.requires_grad, (self,), "gelu")
+        def _bwd():
+            if self.requires_grad:
+                x = self.data
+                k = 0.7978845608028654
+                inner = k * (x + 0.044715 * x * x * x)
+                th = np.tanh(inner)
+                sech2 = 1.0 - th * th
+                dgelu = 0.5 * (1.0 + th) + 0.5 * x * sech2 * k * (1.0 + 3.0 * 0.044715 * x * x)
+                self.grad += out.grad * dgelu
+        out._backward = _bwd
+        return out
+
+    def layer_norm(self, gamma, beta, eps=1e-5):
+        from . import layer_norm as c_ln
+        res = c_ln(self.data, gamma.data, beta.data, eps)
+        out = Tensor(res, self.requires_grad or gamma.requires_grad or beta.requires_grad, (self, gamma, beta), "layer_norm")
+        def _bwd():
+            x = self.data
+            g = gamma.data
+            dy = out.grad
+            mean = np.mean(x, axis=-1, keepdims=True)
+            var = np.mean((x - mean) ** 2, axis=-1, keepdims=True)
+            inv_std = 1.0 / np.sqrt(var + eps)
+            xhat = (x - mean) * inv_std
+            axes = tuple(range(x.ndim - 1))
+            if gamma.requires_grad:
+                gamma.grad += np.sum(dy * xhat, axis=axes)
+            if beta.requires_grad:
+                beta.grad += np.sum(dy, axis=axes)
+            if self.requires_grad:
+                dyg = dy * g
+                m1 = np.mean(dyg, axis=-1, keepdims=True)
+                m2 = np.mean(dyg * xhat, axis=-1, keepdims=True)
+                self.grad += inv_std * (dyg - m1 - xhat * m2)
+        out._backward = _bwd
+        return out
+
+    def rope(self, num_heads, theta=10000.0):
+        from . import apply_rope as c_rope, apply_rope_backward as c_rope_bwd
+        res = c_rope(self.data, num_heads, theta)
+        out = Tensor(res, self.requires_grad, (self,), "rope")
+        def _bwd():
+            if self.requires_grad:
+                self.grad += c_rope_bwd(out.grad, num_heads, theta)
+        out._backward = _bwd
+        return out
+
+    def causal_attention(self, k, v, num_heads):
+        from . import causal_attention as c_attn, causal_attention_backward as c_attn_bwd
+        res = c_attn(self.data, k.data, v.data, num_heads)
+        req = self.requires_grad or k.requires_grad or v.requires_grad
+        out = Tensor(res, req, (self, k, v), "causal_attn")
+        def _bwd():
+            dq, dk, dv = c_attn_bwd(self.data, k.data, v.data, out.grad, num_heads)
+            if self.requires_grad:
+                self.grad += dq
+            if k.requires_grad:
+                k.grad += dk
+            if v.requires_grad:
+                v.grad += dv
+        out._backward = _bwd
+        return out
+
+    def conv2d(self, weight, bias=None, stride=1, padding=0):
+        from . import conv2d as c_conv2d
+        res = c_conv2d(self.data, weight.data, bias.data if bias is not None else None, stride, padding)
+        children = (self, weight, bias) if bias is not None else (self, weight)
+        req = self.requires_grad or weight.requires_grad or (bias is not None and bias.requires_grad)
+        out = Tensor(res, req, children, "conv2d")
+        def _bwd():
+            x = self.data
+            w = weight.data
+            dy = out.grad
+            N, C_in, H, W = x.shape
+            C_out, _, KH, KW = w.shape
+            _, _, OH, OW = dy.shape
+            if bias is not None and bias.requires_grad:
+                bias.grad += np.sum(dy, axis=(0, 2, 3))
+            if weight.requires_grad:
+                dw = np.zeros_like(w)
+                for kh in range(KH):
+                    for kw in range(KW):
+                        for oh in range(OH):
+                            ih = oh * stride - padding + kh
+                            if ih < 0 or ih >= H:
+                                continue
+                            for ow in range(OW):
+                                iw = ow * stride - padding + kw
+                                if iw < 0 or iw >= W:
+                                    continue
+                                dw[:, :, kh, kw] += np.einsum("nc,ni->ci", dy[:, :, oh, ow], x[:, :, ih, iw])
+                weight.grad += dw
+            if self.requires_grad:
+                dx = np.zeros_like(x)
+                for kh in range(KH):
+                    for kw in range(KW):
+                        for oh in range(OH):
+                            ih = oh * stride - padding + kh
+                            if ih < 0 or ih >= H:
+                                continue
+                            for ow in range(OW):
+                                iw = ow * stride - padding + kw
+                                if iw < 0 or iw >= W:
+                                    continue
+                                dx[:, :, ih, iw] += np.einsum("nc,ci->ni", dy[:, :, oh, ow], w[:, :, kh, kw])
+                self.grad += dx
+        out._backward = _bwd
+        return out
+
     def __matmul__(self, other):
         from . import matmul as c_matmul
         res = c_matmul(self.data, other.data)
@@ -242,6 +355,23 @@ class OrvexSCNO:
                 bc2 = 1.0 - 0.999 ** self.t
                 p.data *= decay
                 p.data -= (self.lr * 0.25 / bc1) * gate * u / (np.sqrt(self.v1d[i] / bc2) + 1e-8)
+
+class LoRALinear:
+    def __init__(self, base_weight, rank=8, alpha=16.0, seed=42):
+        rng = np.random.default_rng(seed)
+        in_f, out_f = base_weight.shape
+        self.base_weight = Tensor(base_weight, requires_grad=False)
+        self.A = Tensor(rng.normal(0.0, 1.0 / np.sqrt(in_f), size=(in_f, rank)).astype(np.float32), requires_grad=True)
+        self.B = Tensor(np.zeros((rank, out_f), dtype=np.float32), requires_grad=True)
+        self.scale = float(alpha) / float(rank)
+
+    def parameters(self):
+        return [self.A, self.B]
+
+    def __call__(self, x):
+        base = x @ self.base_weight
+        delta = (x @ self.A) @ self.B
+        return base + (delta * self.scale)
 
 def update_orvex():
     repo_root = Path(__file__).resolve().parent.parent.parent

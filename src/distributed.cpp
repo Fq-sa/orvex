@@ -1,6 +1,8 @@
 #include "orvex/distributed.hpp"
+#include "orvex/backends.hpp"
 #include <arpa/inet.h>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -198,6 +200,161 @@ bool ProcessGroup::sync_gradients(std::vector<Tensor>& params) {
         if (!all_reduce_avg(p.grad(), p.numel())) return false;
     }
     return true;
+}
+
+bool ProcessGroup::all_gather(const float* local_shard, float* full_out, size_t shard_len) {
+    if (!initialized_ || shard_len == 0) return true;
+    std::memcpy(full_out + static_cast<size_t>(rank_) * shard_len, local_shard, shard_len * sizeof(float));
+    if (world_size_ <= 1) return true;
+    for (int step = 0; step < world_size_ - 1; ++step) {
+        int send_chunk = (rank_ - step + world_size_) % world_size_;
+        int recv_chunk = (rank_ - step - 1 + world_size_) % world_size_;
+        if (!exchange_ring(full_out + static_cast<size_t>(send_chunk) * shard_len, shard_len * sizeof(float),
+                           full_out + static_cast<size_t>(recv_chunk) * shard_len, shard_len * sizeof(float))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ProcessGroup::reduce_scatter_avg(const float* full_in, float* local_shard_out, size_t shard_len) {
+    if (!initialized_ || shard_len == 0) return true;
+    if (world_size_ <= 1) {
+        std::memcpy(local_shard_out, full_in, shard_len * sizeof(float));
+        return true;
+    }
+    std::vector<float> work(full_in, full_in + static_cast<size_t>(world_size_) * shard_len);
+    std::vector<float> recv_buf(shard_len);
+    for (int step = 0; step < world_size_ - 1; ++step) {
+        int send_chunk = (rank_ - step + world_size_) % world_size_;
+        int recv_chunk = (rank_ - step - 1 + world_size_) % world_size_;
+        if (!exchange_ring(work.data() + static_cast<size_t>(send_chunk) * shard_len, shard_len * sizeof(float),
+                           recv_buf.data(), shard_len * sizeof(float))) {
+            return false;
+        }
+        float* dst = work.data() + static_cast<size_t>(recv_chunk) * shard_len;
+        for (size_t i = 0; i < shard_len; ++i) dst[i] += recv_buf[i];
+    }
+    int my_final_chunk = (rank_ + 1) % world_size_;
+    std::vector<float> tmp(shard_len);
+    int cur_chunk = my_final_chunk;
+    float* cur_ptr = work.data() + static_cast<size_t>(cur_chunk) * shard_len;
+    if (cur_chunk == rank_) {
+        float inv = 1.0f / static_cast<float>(world_size_);
+        for (size_t i = 0; i < shard_len; ++i) local_shard_out[i] = cur_ptr[i] * inv;
+        return true;
+    }
+    std::vector<float> shifted(work.data() + static_cast<size_t>(my_final_chunk) * shard_len,
+                               work.data() + static_cast<size_t>(my_final_chunk + 1) * shard_len);
+    if (!exchange_ring(shifted.data(), shard_len * sizeof(float),
+                       tmp.data(), shard_len * sizeof(float))) {
+        return false;
+    }
+    float inv = 1.0f / static_cast<float>(world_size_);
+    for (size_t i = 0; i < shard_len; ++i) local_shard_out[i] = tmp[i] * inv;
+    return true;
+}
+
+FSDPZeRO3::FSDPZeRO3(ProcessGroup& pg, float lr, float beta1, float beta2, float eps, float weight_decay)
+    : pg_(pg), lr_(lr), beta1_(beta1), beta2_(beta2), eps_(eps), weight_decay_(weight_decay) {}
+
+size_t FSDPZeRO3::register_param(const std::vector<int64_t>& full_shape, const float* full_init_data) {
+    size_t full_n = 1;
+    for (auto d : full_shape) full_n *= static_cast<size_t>(d);
+    size_t w = static_cast<size_t>(std::max(1, pg_.world_size()));
+    size_t shard = (full_n + w - 1) / w;
+
+    ShardedParam sp;
+    sp.full_shape = full_shape;
+    sp.full_numel = full_n;
+    sp.shard_len = shard;
+    sp.weight_shard.assign(shard, 0.0f);
+    sp.m_shard.assign(shard, 0.0f);
+    sp.v_shard.assign(shard, 0.0f);
+
+    size_t start = static_cast<size_t>(pg_.rank()) * shard;
+    for (size_t i = 0; i < shard && (start + i) < full_n; ++i) {
+        sp.weight_shard[i] = full_init_data[start + i];
+    }
+    params_.push_back(std::move(sp));
+    return params_.size() - 1;
+}
+
+bool FSDPZeRO3::gather_param(size_t idx, float* full_out) {
+    const auto& sp = params_[idx];
+    size_t w = static_cast<size_t>(std::max(1, pg_.world_size()));
+    std::vector<float> padded(w * sp.shard_len, 0.0f);
+    if (!pg_.all_gather(sp.weight_shard.data(), padded.data(), sp.shard_len)) return false;
+    std::memcpy(full_out, padded.data(), sp.full_numel * sizeof(float));
+    return true;
+}
+
+bool FSDPZeRO3::reduce_scatter_and_step(size_t idx, const float* full_grad) {
+    auto& sp = params_[idx];
+    size_t w = static_cast<size_t>(std::max(1, pg_.world_size()));
+    std::vector<float> padded(w * sp.shard_len, 0.0f);
+    std::memcpy(padded.data(), full_grad, sp.full_numel * sizeof(float));
+    std::vector<float> grad_shard(sp.shard_len, 0.0f);
+    if (!pg_.reduce_scatter_avg(padded.data(), grad_shard.data(), sp.shard_len)) return false;
+
+    ++sp.step;
+    float bc1 = 1.0f - std::pow(beta1_, static_cast<float>(sp.step));
+    float bc2 = 1.0f - std::pow(beta2_, static_cast<float>(sp.step));
+    float decay = 1.0f - lr_ * weight_decay_;
+    for (size_t i = 0; i < sp.shard_len; ++i) {
+        float g = grad_shard[i];
+        sp.m_shard[i] = beta1_ * sp.m_shard[i] + (1.0f - beta1_) * g;
+        sp.v_shard[i] = beta2_ * sp.v_shard[i] + (1.0f - beta2_) * g * g;
+        float m_hat = sp.m_shard[i] / bc1;
+        float v_hat = sp.v_shard[i] / bc2;
+        sp.weight_shard[i] = sp.weight_shard[i] * decay - lr_ * m_hat / (std::sqrt(v_hat) + eps_);
+    }
+    return true;
+}
+
+size_t FSDPZeRO3::total_local_params() const {
+    size_t s = 0;
+    for (const auto& p : params_) s += p.shard_len;
+    return s;
+}
+
+size_t FSDPZeRO3::total_full_params() const {
+    size_t s = 0;
+    for (const auto& p : params_) s += p.full_numel;
+    return s;
+}
+
+ColumnParallelLinear::ColumnParallelLinear(ProcessGroup& pg, int in_dim, int out_dim, const float* full_weight_init)
+    : pg_(pg), in_dim_(in_dim), out_dim_(out_dim), local_out_(out_dim / std::max(1, pg.world_size())) {
+    w_local_.assign(static_cast<size_t>(in_dim_) * local_out_, 0.0f);
+    if (full_weight_init) {
+        int col_off = pg_.rank() * local_out_;
+        for (int r = 0; r < in_dim_; ++r) {
+            std::memcpy(w_local_.data() + static_cast<size_t>(r) * local_out_,
+                        full_weight_init + static_cast<size_t>(r) * out_dim_ + col_off,
+                        static_cast<size_t>(local_out_) * sizeof(float));
+        }
+    }
+}
+
+void ColumnParallelLinear::forward(const float* x, float* y_local, int batch_rows) const {
+    cpu::matmul_f32(x, w_local_.data(), y_local, batch_rows, local_out_, in_dim_);
+}
+
+RowParallelLinear::RowParallelLinear(ProcessGroup& pg, int in_dim, int out_dim, const float* full_weight_init)
+    : pg_(pg), out_dim_(out_dim), local_in_(in_dim / std::max(1, pg.world_size())) {
+    w_local_.assign(static_cast<size_t>(local_in_) * out_dim_, 0.0f);
+    if (full_weight_init) {
+        int row_off = pg_.rank() * local_in_;
+        std::memcpy(w_local_.data(),
+                    full_weight_init + static_cast<size_t>(row_off) * out_dim_,
+                    static_cast<size_t>(local_in_) * out_dim_ * sizeof(float));
+    }
+}
+
+bool RowParallelLinear::forward(const float* x_local, float* y_full, int batch_rows) {
+    cpu::matmul_f32(x_local, w_local_.data(), y_full, batch_rows, out_dim_, local_in_);
+    return pg_.all_reduce_sum(y_full, static_cast<size_t>(batch_rows) * out_dim_);
 }
 
 }

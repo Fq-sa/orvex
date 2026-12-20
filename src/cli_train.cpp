@@ -1,5 +1,6 @@
 #include "orvex/arena.hpp"
 #include "orvex/backends.hpp"
+#include "orvex/hf_model.hpp"
 #include "orvex/tensor.hpp"
 
 #include <algorithm>
@@ -57,6 +58,10 @@ struct TrainConfig {
     std::string data_path;
     std::string save_path;
     std::string resume_path;
+    std::string hf_dir;
+    std::string prompt = "Orvex";
+    int max_new_tokens = 24;
+    float temperature = 0.0f;
 };
 
 struct TransformerLayer {
@@ -101,10 +106,52 @@ int main(int argc, char** argv) {
         else if (a == "--data" && i + 1 < argc) cfg.data_path = argv[++i];
         else if (a == "--save" && i + 1 < argc) cfg.save_path = argv[++i];
         else if (a == "--resume" && i + 1 < argc) cfg.resume_path = argv[++i];
+        else if (a == "--hf-dir" && i + 1 < argc) cfg.hf_dir = argv[++i];
+        else if (a == "--prompt" && i + 1 < argc) cfg.prompt = argv[++i];
+        else if (a == "--max-new-tokens" && i + 1 < argc) cfg.max_new_tokens = std::stoi(argv[++i]);
+        else if (a == "--temperature" && i + 1 < argc) cfg.temperature = std::stof(argv[++i]);
     }
 
     metal::initialize();
     RooflineRouter::set_policy(ORVX_BACKEND_METAL);
+
+    if (!cfg.hf_dir.empty()) {
+        hf::TransformerLM lm;
+        if (!lm.load_from_hf_dir(cfg.hf_dir)) {
+            std::cerr << "Failed to load Hugging Face model dir: " << cfg.hf_dir << "\n";
+            return 1;
+        }
+        ByteTokenizer bt;
+        std::vector<int32_t> prompt_ids = lm.has_bpe ? lm.tokenizer.encode(cfg.prompt) : bt.encode(cfg.prompt);
+        for (auto& id : prompt_ids) id = std::max(0, id % lm.config.vocab_size);
+        if (cfg.mode == "generate") {
+            auto out_ids = lm.generate(prompt_ids, cfg.max_new_tokens, cfg.temperature);
+            std::string txt = lm.has_bpe ? lm.tokenizer.decode(out_ids) : bt.decode(out_ids);
+            std::cout << txt << "\n";
+            return 0;
+        }
+        lm.inject_lora(cfg.lora_rank, static_cast<float>(cfg.lora_rank * 2));
+        auto params = lm.lora_parameters();
+        OrvexSCNO opt(params, cfg.lr);
+        std::vector<int32_t> inp(prompt_ids.begin(), prompt_ids.end() - 1);
+        std::vector<int32_t> tgt(prompt_ids.begin() + 1, prompt_ids.end());
+        if (inp.empty()) { inp = {0}; tgt = {1 % lm.config.vocab_size}; }
+        for (int s = 1; s <= cfg.steps; ++s) {
+            auto cp = scratch_arena().save();
+            opt.zero_grad();
+            float loss_val = 0.0f;
+            Tensor logits = lm.forward_logits(inp);
+            Tensor loss = cross_entropy(logits, tgt, &loss_val);
+            loss.backward();
+            opt.step();
+            scratch_arena().restore(cp);
+            if (s == 1 || s == cfg.steps || (cfg.log_every > 0 && s % cfg.log_every == 0)) {
+                std::cout << "hf_lora step=" << s << " loss=" << loss_val << "\n";
+            }
+        }
+        if (!cfg.save_path.empty()) lm.save_lora(cfg.save_path);
+        return 0;
+    }
 
     bool is_cp = (cfg.mode == "cp");
     bool is_ft = (cfg.mode == "finetune");

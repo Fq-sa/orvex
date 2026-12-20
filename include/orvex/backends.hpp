@@ -92,6 +92,14 @@ void add_f16(const orvx_buffer_t& a_f16, const orvx_buffer_t& b_f16, const orvx_
 void gelu_f32(const orvx_buffer_t& x, const orvx_buffer_t& out, size_t n);
 void layer_norm_f32(const orvx_buffer_t& x, const orvx_buffer_t& gamma, const orvx_buffer_t& beta,
                     const orvx_buffer_t& out, int rows, int cols, float eps = 1e-5f);
+void conv2d_f32(const orvx_buffer_t& input, const orvx_buffer_t& weight, const orvx_buffer_t* bias,
+                const orvx_buffer_t& out, int N, int C_in, int H, int W,
+                int C_out, int KH, int KW, int stride, int padding);
+void conv2d_backward_f32(const orvx_buffer_t& input, const orvx_buffer_t& weight,
+                         const orvx_buffer_t& dy, const orvx_buffer_t* dx,
+                         const orvx_buffer_t* dw, const orvx_buffer_t* db,
+                         int N, int C_in, int H, int W,
+                         int C_out, int KH, int KW, int stride, int padding);
 
 void apply_rope_f32(const orvx_buffer_t& x, int seq_len, int num_heads, int head_dim, float theta = 10000.0f);
 void apply_rope_backward_f32(const orvx_buffer_t& dx, int seq_len, int num_heads, int head_dim, float theta = 10000.0f);

@@ -776,6 +776,130 @@ kernel void orvex_layer_norm_f32(
         yr[c] = (xr[c] - mean) * inv_std * gamma[c] + beta[c];
     }
 }
+
+struct Conv2dParams {
+    int N, C_in, H, W, C_out, KH, KW, OH, OW, stride, padding, has_bias;
+};
+
+kernel void orvex_conv2d_f32(
+    device const float* input [[buffer(0)]],
+    device const float* weight [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant Conv2dParams& p [[buffer(4)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint total = uint(p.N * p.C_out * p.OH * p.OW);
+    if (gid >= total) return;
+    int ow = int(gid % uint(p.OW));
+    int tmp = int(gid / uint(p.OW));
+    int oh = tmp % p.OH;
+    tmp /= p.OH;
+    int co = tmp % p.C_out;
+    int n = tmp / p.C_out;
+
+    float acc = p.has_bias ? bias[co] : 0.0f;
+    for (int ci = 0; ci < p.C_in; ++ci) {
+        for (int kh = 0; kh < p.KH; ++kh) {
+            int ih = oh * p.stride - p.padding + kh;
+            if (ih < 0 || ih >= p.H) continue;
+            for (int kw = 0; kw < p.KW; ++kw) {
+                int iw = ow * p.stride - p.padding + kw;
+                if (iw < 0 || iw >= p.W) continue;
+                float xv = input[((n * p.C_in + ci) * p.H + ih) * p.W + iw];
+                float wv = weight[((co * p.C_in + ci) * p.KH + kh) * p.KW + kw];
+                acc = fma(xv, wv, acc);
+            }
+        }
+    }
+    out[gid] = acc;
+}
+
+kernel void orvex_conv2d_bwd_dx_f32(
+    device const float* weight [[buffer(0)]],
+    device const float* dy [[buffer(1)]],
+    device float* dx [[buffer(2)]],
+    constant Conv2dParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint total = uint(p.N * p.C_in * p.H * p.W);
+    if (gid >= total) return;
+    int iw = int(gid % uint(p.W));
+    int tmp = int(gid / uint(p.W));
+    int ih = tmp % p.H;
+    tmp /= p.H;
+    int ci = tmp % p.C_in;
+    int n = tmp / p.C_in;
+
+    float acc = 0.0f;
+    for (int co = 0; co < p.C_out; ++co) {
+        for (int kh = 0; kh < p.KH; ++kh) {
+            int h_num = ih + p.padding - kh;
+            if (h_num < 0 || (h_num % p.stride) != 0) continue;
+            int oh = h_num / p.stride;
+            if (oh >= p.OH) continue;
+            for (int kw = 0; kw < p.KW; ++kw) {
+                int w_num = iw + p.padding - kw;
+                if (w_num < 0 || (w_num % p.stride) != 0) continue;
+                int ow = w_num / p.stride;
+                if (ow >= p.OW) continue;
+                float dv = dy[((n * p.C_out + co) * p.OH + oh) * p.OW + ow];
+                float wv = weight[((co * p.C_in + ci) * p.KH + kh) * p.KW + kw];
+                acc = fma(dv, wv, acc);
+            }
+        }
+    }
+    dx[gid] += acc;
+}
+
+kernel void orvex_conv2d_bwd_dw_f32(
+    device const float* input [[buffer(0)]],
+    device const float* dy [[buffer(1)]],
+    device float* dw [[buffer(2)]],
+    constant Conv2dParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint total = uint(p.C_out * p.C_in * p.KH * p.KW);
+    if (gid >= total) return;
+    int kw = int(gid % uint(p.KW));
+    int tmp = int(gid / uint(p.KW));
+    int kh = tmp % p.KH;
+    tmp /= p.KH;
+    int ci = tmp % p.C_in;
+    int co = tmp / p.C_in;
+
+    float acc = 0.0f;
+    for (int n = 0; n < p.N; ++n) {
+        for (int oh = 0; oh < p.OH; ++oh) {
+            int ih = oh * p.stride - p.padding + kh;
+            if (ih < 0 || ih >= p.H) continue;
+            for (int ow = 0; ow < p.OW; ++ow) {
+                int iw = ow * p.stride - p.padding + kw;
+                if (iw < 0 || iw >= p.W) continue;
+                float xv = input[((n * p.C_in + ci) * p.H + ih) * p.W + iw];
+                float dv = dy[((n * p.C_out + co) * p.OH + oh) * p.OW + ow];
+                acc = fma(xv, dv, acc);
+            }
+        }
+    }
+    dw[gid] += acc;
+}
+
+kernel void orvex_conv2d_bwd_db_f32(
+    device const float* dy [[buffer(0)]],
+    device float* db [[buffer(1)]],
+    constant Conv2dParams& p [[buffer(2)]],
+    uint co [[thread_position_in_grid]])
+{
+    if (int(co) >= p.C_out) return;
+    float acc = 0.0f;
+    int spatial = p.OH * p.OW;
+    for (int n = 0; n < p.N; ++n) {
+        device const float* dptr = dy + (n * p.C_out + int(co)) * spatial;
+        for (int s = 0; s < spatial; ++s) acc += dptr[s];
+    }
+    db[co] += acc;
+}
 )";
 
 struct MetalState {
@@ -809,6 +933,10 @@ struct MetalState {
     id<MTLComputePipelineState> pso_add_f16 = nil;
     id<MTLComputePipelineState> pso_gelu = nil;
     id<MTLComputePipelineState> pso_layer_norm = nil;
+    id<MTLComputePipelineState> pso_conv2d = nil;
+    id<MTLComputePipelineState> pso_conv2d_bwd_dx = nil;
+    id<MTLComputePipelineState> pso_conv2d_bwd_dw = nil;
+    id<MTLComputePipelineState> pso_conv2d_bwd_db = nil;
 
     std::unordered_map<uint64_t, void*> jit_cache;
 
@@ -928,6 +1056,10 @@ bool initialize() {
         st.pso_add_f16 = make_pso(st.builtin_lib, @"orvex_add_f16_vec4");
         st.pso_gelu = make_pso(st.builtin_lib, @"orvex_gelu_f32");
         st.pso_layer_norm = make_pso(st.builtin_lib, @"orvex_layer_norm_f32");
+        st.pso_conv2d = make_pso(st.builtin_lib, @"orvex_conv2d_f32");
+        st.pso_conv2d_bwd_dx = make_pso(st.builtin_lib, @"orvex_conv2d_bwd_dx_f32");
+        st.pso_conv2d_bwd_dw = make_pso(st.builtin_lib, @"orvex_conv2d_bwd_dw_f32");
+        st.pso_conv2d_bwd_db = make_pso(st.builtin_lib, @"orvex_conv2d_bwd_db_f32");
 
         st.available = (st.pso_rms != nil && st.pso_attn_fwd != nil && st.pso_ce != nil && st.pso_q4_gemm != nil);
     }
@@ -1667,6 +1799,83 @@ void layer_norm_f32(const orvx_buffer_t& x, const orvx_buffer_t& gamma, const or
         [scope.enc setBytes:&p length:sizeof(p) atIndex:4];
         NSUInteger tg = (cols >= 256) ? 256 : 64;
         [scope.enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    }
+}
+
+void conv2d_f32(const orvx_buffer_t& input, const orvx_buffer_t& weight, const orvx_buffer_t* bias,
+                const orvx_buffer_t& out, int N, int C_in, int H, int W,
+                int C_out, int KH, int KW, int stride, int padding) {
+    if (!is_available()) return;
+    int OH = (H + 2 * padding - KH) / stride + 1;
+    int OW = (W + 2 * padding - KW) / stride + 1;
+    uint32_t total = static_cast<uint32_t>(N * C_out * OH * OW);
+    struct { int N, C_in, H, W, C_out, KH, KW, OH, OW, stride, padding, has_bias; } p = {
+        N, C_in, H, W, C_out, KH, KW, OH, OW, stride, padding, (bias != nullptr) ? 1 : 0
+    };
+    @autoreleasepool {
+        EncoderScope scope;
+        [scope.enc setComputePipelineState:state().pso_conv2d];
+        id<MTLBuffer> bi = nil, bw = nil, bb = nil, bo = nil;
+        NSUInteger oi = 0, ow_off = 0, ob = 0, oo = 0;
+        resolve_mtl(input, bi, oi); resolve_mtl(weight, bw, ow_off); resolve_mtl(out, bo, oo);
+        if (bias) resolve_mtl(*bias, bb, ob); else { bb = bw; ob = ow_off; }
+        [scope.enc setBuffer:bi offset:oi atIndex:0];
+        [scope.enc setBuffer:bw offset:ow_off atIndex:1];
+        [scope.enc setBuffer:bb offset:ob atIndex:2];
+        [scope.enc setBuffer:bo offset:oo atIndex:3];
+        [scope.enc setBytes:&p length:sizeof(p) atIndex:4];
+        [scope.enc dispatchThreads:MTLSizeMake(total, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+}
+
+void conv2d_backward_f32(const orvx_buffer_t& input, const orvx_buffer_t& weight,
+                         const orvx_buffer_t& dy, const orvx_buffer_t* dx,
+                         const orvx_buffer_t* dw, const orvx_buffer_t* db,
+                         int N, int C_in, int H, int W,
+                         int C_out, int KH, int KW, int stride, int padding) {
+    if (!is_available()) return;
+    int OH = (H + 2 * padding - KH) / stride + 1;
+    int OW = (W + 2 * padding - KW) / stride + 1;
+    struct { int N, C_in, H, W, C_out, KH, KW, OH, OW, stride, padding, has_bias; } p = {
+        N, C_in, H, W, C_out, KH, KW, OH, OW, stride, padding, (db != nullptr) ? 1 : 0
+    };
+    @autoreleasepool {
+        EncoderScope scope;
+        id<MTLBuffer> bi = nil, bw = nil, bdy = nil;
+        NSUInteger oi = 0, ow_off = 0, ody = 0;
+        resolve_mtl(input, bi, oi); resolve_mtl(weight, bw, ow_off); resolve_mtl(dy, bdy, ody);
+        if (dx) {
+            id<MTLBuffer> bdx = nil; NSUInteger odx = 0;
+            resolve_mtl(*dx, bdx, odx);
+            [scope.enc setComputePipelineState:state().pso_conv2d_bwd_dx];
+            [scope.enc setBuffer:bw offset:ow_off atIndex:0];
+            [scope.enc setBuffer:bdy offset:ody atIndex:1];
+            [scope.enc setBuffer:bdx offset:odx atIndex:2];
+            [scope.enc setBytes:&p length:sizeof(p) atIndex:3];
+            uint32_t tot = static_cast<uint32_t>(N * C_in * H * W);
+            [scope.enc dispatchThreads:MTLSizeMake(tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        if (dw) {
+            id<MTLBuffer> bdw = nil; NSUInteger odw = 0;
+            resolve_mtl(*dw, bdw, odw);
+            [scope.enc setComputePipelineState:state().pso_conv2d_bwd_dw];
+            [scope.enc setBuffer:bi offset:oi atIndex:0];
+            [scope.enc setBuffer:bdy offset:ody atIndex:1];
+            [scope.enc setBuffer:bdw offset:odw atIndex:2];
+            [scope.enc setBytes:&p length:sizeof(p) atIndex:3];
+            uint32_t tot = static_cast<uint32_t>(C_out * C_in * KH * KW);
+            [scope.enc dispatchThreads:MTLSizeMake(tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        if (db) {
+            id<MTLBuffer> bdb = nil; NSUInteger odb = 0;
+            resolve_mtl(*db, bdb, odb);
+            [scope.enc setComputePipelineState:state().pso_conv2d_bwd_db];
+            [scope.enc setBuffer:bdy offset:ody atIndex:0];
+            [scope.enc setBuffer:bdb offset:odb atIndex:1];
+            [scope.enc setBytes:&p length:sizeof(p) atIndex:2];
+            [scope.enc dispatchThreads:MTLSizeMake(static_cast<uint32_t>(C_out), 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(std::min(C_out, 64), 1, 1)];
+        }
     }
 }
 
