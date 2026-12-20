@@ -123,3 +123,5 @@ def emit_kernel(target: int = BACKEND_METAL) -> str:
     buf = ctypes.create_string_buffer(4096)
     _lib.orvex_emit_kernel(target, buf, 4096)
     return buf.value.decode("utf-8")
+
+from .autograd import Tensor, AdamW, OrvexSCNO, update_orvex as update

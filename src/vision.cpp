@@ -211,21 +211,26 @@ Tensor layer_norm(const Tensor& x, const Tensor& gamma, const Tensor& beta, floa
     bool req = is_grad_enabled() && (x.requires_grad() || gamma.requires_grad() || beta.requires_grad());
     Tensor out = Tensor::empty(x.shape(), req, false);
 
-    for (int r = 0; r < rows; ++r) {
-        const float* xr = x.data() + static_cast<size_t>(r) * cols;
-        float* yr = out.data() + static_cast<size_t>(r) * cols;
-        double mean = 0.0;
-        for (int c = 0; c < cols; ++c) mean += xr[c];
-        mean /= cols;
-        double var = 0.0;
-        for (int c = 0; c < cols; ++c) {
-            double d = xr[c] - mean;
-            var += d * d;
-        }
-        float inv_std = 1.0f / std::sqrt(static_cast<float>(var / cols) + eps);
-        for (int c = 0; c < cols; ++c) {
-            float xn = (xr[c] - static_cast<float>(mean)) * inv_std;
-            yr[c] = xn * gamma.data()[c] + beta.data()[c];
+    bool use_gpu = metal::in_graph() || (RooflineRouter::get_policy() == ORVX_BACKEND_METAL && metal::is_available());
+    if (use_gpu) {
+        metal::layer_norm_f32(x.buffer(), gamma.buffer(), beta.buffer(), out.buffer(), rows, cols, eps);
+    } else {
+        for (int r = 0; r < rows; ++r) {
+            const float* xr = x.data() + static_cast<size_t>(r) * cols;
+            float* yr = out.data() + static_cast<size_t>(r) * cols;
+            double mean = 0.0;
+            for (int c = 0; c < cols; ++c) mean += xr[c];
+            mean /= cols;
+            double var = 0.0;
+            for (int c = 0; c < cols; ++c) {
+                double d = xr[c] - mean;
+                var += d * d;
+            }
+            float inv_std = 1.0f / std::sqrt(static_cast<float>(var / cols) + eps);
+            for (int c = 0; c < cols; ++c) {
+                float xn = (xr[c] - static_cast<float>(mean)) * inv_std;
+                yr[c] = xn * gamma.data()[c] + beta.data()[c];
+            }
         }
     }
 
@@ -372,12 +377,17 @@ Tensor group_norm(const Tensor& x, const Tensor& gamma, const Tensor& beta,
 Tensor gelu(const Tensor& x) {
     bool req = is_grad_enabled() && x.requires_grad();
     Tensor out = Tensor::empty(x.shape(), req, false);
-    constexpr float c0 = 0.7978845608f;
-    constexpr float c1 = 0.044715f;
-    for (size_t i = 0; i < x.numel(); ++i) {
-        float v = x.data()[i];
-        float t = std::tanh(c0 * (v + c1 * v * v * v));
-        out.data()[i] = 0.5f * v * (1.0f + t);
+    bool use_gpu = metal::in_graph() || (RooflineRouter::get_policy() == ORVX_BACKEND_METAL && metal::is_available());
+    if (use_gpu) {
+        metal::gelu_f32(x.buffer(), out.buffer(), x.numel());
+    } else {
+        constexpr float c0 = 0.7978845608f;
+        constexpr float c1 = 0.044715f;
+        for (size_t i = 0; i < x.numel(); ++i) {
+            float v = x.data()[i];
+            float t = std::tanh(c0 * (v + c1 * v * v * v));
+            out.data()[i] = 0.5f * v * (1.0f + t);
+        }
     }
     if (req) {
         auto x_impl = x.impl();

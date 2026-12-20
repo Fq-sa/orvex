@@ -712,6 +712,61 @@ kernel void orvex_add_f16_vec4(
     if (gid >= n4) return;
     out[gid] = a[gid] + b[gid];
 }
+
+kernel void orvex_gelu_f32(
+    device const float* x [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant uint& N [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= N) return;
+    float v = x[gid];
+    out[gid] = 0.5f * v * (1.0f + tanh(0.7978845608f * (v + 0.044715f * v * v * v)));
+}
+
+kernel void orvex_layer_norm_f32(
+    device const float* x [[buffer(0)]],
+    device const float* gamma [[buffer(1)]],
+    device const float* beta [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant RmsParams& p [[buffer(4)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+    if (row >= p.rows) return;
+    device const float* xr = x + row * p.cols;
+    device float* yr = out + row * p.cols;
+    threadgroup float sh[32];
+    uint nsimds = (tg_size + 31) >> 5;
+
+    float s = 0.0f;
+    for (uint c = tid; c < p.cols; c += tg_size) s += xr[c];
+    s = simd_sum(s);
+    if ((tid & 31) == 0) sh[tid >> 5] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = simd_sum((tid < nsimds) ? sh[tid] : 0.0f);
+    if (tid == 0) sh[0] = tot / float(p.cols);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mean = sh[0];
+
+    float vs = 0.0f;
+    for (uint c = tid; c < p.cols; c += tg_size) {
+        float d = xr[c] - mean;
+        vs += d * d;
+    }
+    vs = simd_sum(vs);
+    if ((tid & 31) == 0) sh[tid >> 5] = vs;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float vtot = simd_sum((tid < nsimds) ? sh[tid] : 0.0f);
+    if (tid == 0) sh[0] = rsqrt(vtot / float(p.cols) + p.eps);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_std = sh[0];
+
+    for (uint c = tid; c < p.cols; c += tg_size) {
+        yr[c] = (xr[c] - mean) * inv_std * gamma[c] + beta[c];
+    }
+}
 )";
 
 struct MetalState {
@@ -743,6 +798,8 @@ struct MetalState {
     id<MTLComputePipelineState> pso_split_swiglu_bwd = nil;
     id<MTLComputePipelineState> pso_split_swiglu_f16 = nil;
     id<MTLComputePipelineState> pso_add_f16 = nil;
+    id<MTLComputePipelineState> pso_gelu = nil;
+    id<MTLComputePipelineState> pso_layer_norm = nil;
 
     std::unordered_map<uint64_t, void*> jit_cache;
 
@@ -860,6 +917,8 @@ bool initialize() {
         st.pso_split_swiglu_bwd = make_pso(st.builtin_lib, @"orvex_split_swiglu_bwd_f32");
         st.pso_split_swiglu_f16 = make_pso(st.builtin_lib, @"orvex_split_swiglu_f16");
         st.pso_add_f16 = make_pso(st.builtin_lib, @"orvex_add_f16_vec4");
+        st.pso_gelu = make_pso(st.builtin_lib, @"orvex_gelu_f32");
+        st.pso_layer_norm = make_pso(st.builtin_lib, @"orvex_layer_norm_f32");
 
         st.available = (st.pso_rms != nil && st.pso_attn_fwd != nil && st.pso_ce != nil && st.pso_q4_gemm != nil);
     }
@@ -1533,6 +1592,40 @@ void fused_adamw_f32(const orvx_buffer_t& param, const orvx_buffer_t& grad,
         [scope.enc setBuffer:bv offset:ov atIndex:3];
         [scope.enc setBytes:&params length:sizeof(params) atIndex:4];
         [scope.enc dispatchThreads:MTLSizeMake(params.n4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+}
+
+void gelu_f32(const orvx_buffer_t& x, const orvx_buffer_t& out, size_t n) {
+    if (!is_available()) return;
+    @autoreleasepool {
+        EncoderScope scope;
+        [scope.enc setComputePipelineState:state().pso_gelu];
+        id<MTLBuffer> bx = nil, bo = nil; NSUInteger ox = 0, oo = 0;
+        resolve_mtl(x, bx, ox); resolve_mtl(out, bo, oo);
+        uint32_t N = static_cast<uint32_t>(n);
+        [scope.enc setBuffer:bx offset:ox atIndex:0];
+        [scope.enc setBuffer:bo offset:oo atIndex:1];
+        [scope.enc setBytes:&N length:sizeof(N) atIndex:2];
+        [scope.enc dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+}
+
+void layer_norm_f32(const orvx_buffer_t& x, const orvx_buffer_t& gamma, const orvx_buffer_t& beta,
+                    const orvx_buffer_t& out, int rows, int cols, float eps) {
+    if (!is_available()) return;
+    @autoreleasepool {
+        EncoderScope scope;
+        [scope.enc setComputePipelineState:state().pso_layer_norm];
+        id<MTLBuffer> bx = nil, bg = nil, bb = nil, bo = nil; NSUInteger ox = 0, og = 0, ob = 0, oo = 0;
+        resolve_mtl(x, bx, ox); resolve_mtl(gamma, bg, og); resolve_mtl(beta, bb, ob); resolve_mtl(out, bo, oo);
+        struct { uint32_t rows, cols; float eps; } p = { static_cast<uint32_t>(rows), static_cast<uint32_t>(cols), eps };
+        [scope.enc setBuffer:bx offset:ox atIndex:0];
+        [scope.enc setBuffer:bg offset:og atIndex:1];
+        [scope.enc setBuffer:bb offset:ob atIndex:2];
+        [scope.enc setBuffer:bo offset:oo atIndex:3];
+        [scope.enc setBytes:&p length:sizeof(p) atIndex:4];
+        NSUInteger tg = (cols >= 256) ? 256 : 64;
+        [scope.enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
     }
 }
 

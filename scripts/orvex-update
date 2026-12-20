@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+echo "Updating Orvex in ${ROOT_DIR}..."
+git -C "${ROOT_DIR}" pull --ff-only origin main
+cmake -S "${ROOT_DIR}" -B "${ROOT_DIR}/build" -DCMAKE_BUILD_TYPE=Release
+cmake --build "${ROOT_DIR}/build" -j
+"${ROOT_DIR}/build/orvex-audit"
+echo "Orvex updated and verified."

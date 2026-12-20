@@ -1,4 +1,5 @@
 #include "orvex/backends.hpp"
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
@@ -43,6 +44,99 @@ extern "C" __global__ void orvex_gpu_swiglu_f32(
     float g = gate[i];
     out[i] = (g / (1.0f + expf(-g))) * up[i];
 }
+
+extern "C" __global__ void orvex_gpu_rms_norm_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    int rows, int cols, float eps)
+{
+    int r = blockIdx.x;
+    if (r >= rows) return;
+    const float* xr = x + r * cols;
+    float* yr = out + r * cols;
+    float s = 0.0f;
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) s += xr[c] * xr[c];
+    __shared__ float sh[256];
+    sh[threadIdx.x] = s;
+    __syncthreads();
+    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) sh[threadIdx.x] += sh[threadIdx.x + stride];
+        __syncthreads();
+    }
+    float inv = rsqrtf(sh[0] / (float)cols + eps);
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) yr[c] = xr[c] * inv * w[c];
+}
+
+extern "C" __global__ void orvex_gpu_causal_attn_f32(
+    const float* __restrict__ Q,
+    const float* __restrict__ K,
+    const float* __restrict__ V,
+    float* __restrict__ O,
+    int seq_len, int num_heads, int head_dim, float scale)
+{
+    int i = blockIdx.x;
+    int h = blockIdx.y;
+    int d = threadIdx.x;
+    if (i >= seq_len || h >= num_heads || d >= head_dim) return;
+    int dm = num_heads * head_dim;
+    const float* qi = Q + i * dm + h * head_dim;
+    float m_i = -1e30f, l_i = 0.0f, acc = 0.0f;
+    for (int j = 0; j <= i; ++j) {
+        const float* kj = K + j * dm + h * head_dim;
+        const float* vj = V + j * dm + h * head_dim;
+        float dot = 0.0f;
+        for (int k = 0; k < head_dim; ++k) dot += qi[k] * kj[k];
+        float s = dot * scale;
+        float m_new = fmaxf(m_i, s);
+        float a = expf(m_i - m_new);
+        float b = expf(s - m_new);
+        l_i = l_i * a + b;
+        acc = acc * a + b * vj[d];
+        m_i = m_new;
+    }
+    O[i * dm + h * head_dim + d] = acc / l_i;
+}
+
+extern "C" __global__ void orvex_gpu_cross_entropy_f32(
+    const float* __restrict__ logits,
+    const int* __restrict__ targets,
+    float* __restrict__ losses,
+    float* __restrict__ dlogits,
+    int rows, int vocab)
+{
+    int r = blockIdx.x;
+    if (r >= rows) return;
+    const float* x = logits + r * vocab;
+    int t = targets[r];
+    float mx = -1e30f;
+    for (int v = 0; v < vocab; ++v) mx = fmaxf(mx, x[v]);
+    float sm = 0.0f;
+    for (int v = 0; v < vocab; ++v) sm += expf(x[v] - mx);
+    if (threadIdx.x == 0) losses[r] = (mx + logf(sm)) - x[t];
+    float inv_s = 1.0f / sm;
+    float inv_r = 1.0f / (float)rows;
+    for (int v = threadIdx.x; v < vocab; v += blockDim.x) {
+        float p = expf(x[v] - mx) * inv_s;
+        dlogits[r * vocab + v] += (p - (v == t ? 1.0f : 0.0f)) * inv_r;
+    }
+}
+
+extern "C" __global__ void orvex_gpu_adamw_f32(
+    float* __restrict__ p,
+    const float* __restrict__ g,
+    float* __restrict__ m,
+    float* __restrict__ v,
+    unsigned int N, float beta1, float beta2, float ss, float isb2, float eps, float decay)
+{
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    float gv = g[i];
+    float mv = beta1 * m[i] + (1.0f - beta1) * gv;
+    float vv = beta2 * v[i] + (1.0f - beta2) * gv * gv;
+    m[i] = mv; v[i] = vv;
+    p[i] = p[i] * decay - ss * mv / (sqrtf(vv) * isb2 + eps);
+}
 )";
 
 namespace cuda {
@@ -66,6 +160,10 @@ struct CudaRuntime {
     CUmodule builtin_mod = nullptr;
     CUfunction fn_gemm = nullptr;
     CUfunction fn_swiglu = nullptr;
+    CUfunction fn_rms = nullptr;
+    CUfunction fn_attn = nullptr;
+    CUfunction fn_ce = nullptr;
+    CUfunction fn_adamw = nullptr;
     char dev_name[128]{};
     std::unordered_map<uint64_t, CUfunction> jit_cache;
 
@@ -154,6 +252,10 @@ bool initialize() {
         if (compile_ptx_module(kBuiltinGpuKernels, r.builtin_mod)) {
             r.cuModuleGetFunction(&r.fn_gemm, r.builtin_mod, "orvex_gpu_gemm_f32");
             r.cuModuleGetFunction(&r.fn_swiglu, r.builtin_mod, "orvex_gpu_swiglu_f32");
+            r.cuModuleGetFunction(&r.fn_rms, r.builtin_mod, "orvex_gpu_rms_norm_f32");
+            r.cuModuleGetFunction(&r.fn_attn, r.builtin_mod, "orvex_gpu_causal_attn_f32");
+            r.cuModuleGetFunction(&r.fn_ce, r.builtin_mod, "orvex_gpu_cross_entropy_f32");
+            r.cuModuleGetFunction(&r.fn_adamw, r.builtin_mod, "orvex_gpu_adamw_f32");
         }
     }
     r.ready = true;
@@ -235,6 +337,38 @@ bool fused_swiglu_f32(void* dGate, void* dUp, void* dOut, uint32_t n) {
                                256, 1, 1, 0, nullptr, args, nullptr) == 0;
 }
 
+bool rms_norm_f32(void* dX, void* dW, void* dOut, int rows, int cols, float eps) {
+    if (!initialize() || !rt().fn_rms) return false;
+    CUdeviceptr x = reinterpret_cast<CUdeviceptr>(dX), w = reinterpret_cast<CUdeviceptr>(dW), o = reinterpret_cast<CUdeviceptr>(dOut);
+    void* args[] = {&x, &w, &o, &rows, &cols, &eps};
+    return rt().cuLaunchKernel(rt().fn_rms, rows, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr) == 0;
+}
+
+bool causal_attention_f32(void* dQ, void* dK, void* dV, void* dO, int seq_len, int num_heads, int head_dim) {
+    if (!initialize() || !rt().fn_attn) return false;
+    CUdeviceptr q = reinterpret_cast<CUdeviceptr>(dQ), k = reinterpret_cast<CUdeviceptr>(dK), v = reinterpret_cast<CUdeviceptr>(dV), o = reinterpret_cast<CUdeviceptr>(dO);
+    float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    void* args[] = {&q, &k, &v, &o, &seq_len, &num_heads, &head_dim, &scale};
+    return rt().cuLaunchKernel(rt().fn_attn, seq_len, num_heads, 1, head_dim, 1, 1, 0, nullptr, args, nullptr) == 0;
+}
+
+bool cross_entropy_f32(void* dLogits, void* dTargets, void* dLoss, void* dLogitsGrad, int rows, int vocab) {
+    if (!initialize() || !rt().fn_ce) return false;
+    CUdeviceptr l = reinterpret_cast<CUdeviceptr>(dLogits), t = reinterpret_cast<CUdeviceptr>(dTargets), ls = reinterpret_cast<CUdeviceptr>(dLoss), dg = reinterpret_cast<CUdeviceptr>(dLogitsGrad);
+    void* args[] = {&l, &t, &ls, &dg, &rows, &vocab};
+    return rt().cuLaunchKernel(rt().fn_ce, rows, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr) == 0;
+}
+
+bool fused_adamw_f32(void* dP, void* dG, void* dM, void* dV, uint32_t n, float lr, float b1, float b2, float eps, float wd, int step) {
+    if (!initialize() || !rt().fn_adamw) return false;
+    CUdeviceptr p = reinterpret_cast<CUdeviceptr>(dP), g = reinterpret_cast<CUdeviceptr>(dG), m = reinterpret_cast<CUdeviceptr>(dM), v = reinterpret_cast<CUdeviceptr>(dV);
+    float ss = lr / (1.0f - std::pow(b1, static_cast<float>(step)));
+    float isb2 = 1.0f / std::sqrt(1.0f - std::pow(b2, static_cast<float>(step)));
+    float decay = 1.0f - lr * wd;
+    void* args[] = {&p, &g, &m, &v, &n, &b1, &b2, &ss, &isb2, &eps, &decay};
+    return rt().cuLaunchKernel(rt().fn_adamw, (n + 255) / 256, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr) == 0;
+}
+
 void sync() {
     if (rt().ready && rt().cuCtxSynchronize) rt().cuCtxSynchronize();
 }
@@ -257,6 +391,10 @@ struct HipRuntime {
     hipModule_t builtin_mod = nullptr;
     hipFunction_t fn_gemm = nullptr;
     hipFunction_t fn_swiglu = nullptr;
+    hipFunction_t fn_rms = nullptr;
+    hipFunction_t fn_attn = nullptr;
+    hipFunction_t fn_ce = nullptr;
+    hipFunction_t fn_adamw = nullptr;
     std::unordered_map<uint64_t, hipFunction_t> jit_cache;
 
     hipError_t (*hipInit)(unsigned int) = nullptr;
@@ -329,6 +467,10 @@ bool initialize() {
         if (compile_hip_module(kBuiltinGpuKernels, r.builtin_mod)) {
             r.hipModuleGetFunction(&r.fn_gemm, r.builtin_mod, "orvex_gpu_gemm_f32");
             r.hipModuleGetFunction(&r.fn_swiglu, r.builtin_mod, "orvex_gpu_swiglu_f32");
+            r.hipModuleGetFunction(&r.fn_rms, r.builtin_mod, "orvex_gpu_rms_norm_f32");
+            r.hipModuleGetFunction(&r.fn_attn, r.builtin_mod, "orvex_gpu_causal_attn_f32");
+            r.hipModuleGetFunction(&r.fn_ce, r.builtin_mod, "orvex_gpu_cross_entropy_f32");
+            r.hipModuleGetFunction(&r.fn_adamw, r.builtin_mod, "orvex_gpu_adamw_f32");
         }
     }
     r.ready = true;
@@ -398,6 +540,34 @@ bool fused_swiglu_f32(void* dGate, void* dUp, void* dOut, uint32_t n) {
     void* args[] = {&dGate, &dUp, &dOut, &n};
     return hrt().hipModuleLaunchKernel(hrt().fn_swiglu, (n + 255) / 256, 1, 1,
                                        256, 1, 1, 0, nullptr, args, nullptr) == 0;
+}
+
+bool rms_norm_f32(void* dX, void* dW, void* dOut, int rows, int cols, float eps) {
+    if (!initialize() || !hrt().fn_rms) return false;
+    void* args[] = {&dX, &dW, &dOut, &rows, &cols, &eps};
+    return hrt().hipModuleLaunchKernel(hrt().fn_rms, rows, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr) == 0;
+}
+
+bool causal_attention_f32(void* dQ, void* dK, void* dV, void* dO, int seq_len, int num_heads, int head_dim) {
+    if (!initialize() || !hrt().fn_attn) return false;
+    float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    void* args[] = {&dQ, &dK, &dV, &dO, &seq_len, &num_heads, &head_dim, &scale};
+    return hrt().hipModuleLaunchKernel(hrt().fn_attn, seq_len, num_heads, 1, head_dim, 1, 1, 0, nullptr, args, nullptr) == 0;
+}
+
+bool cross_entropy_f32(void* dLogits, void* dTargets, void* dLoss, void* dLogitsGrad, int rows, int vocab) {
+    if (!initialize() || !hrt().fn_ce) return false;
+    void* args[] = {&dLogits, &dTargets, &dLoss, &dLogitsGrad, &rows, &vocab};
+    return hrt().hipModuleLaunchKernel(hrt().fn_ce, rows, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr) == 0;
+}
+
+bool fused_adamw_f32(void* dP, void* dG, void* dM, void* dV, uint32_t n, float lr, float b1, float b2, float eps, float wd, int step) {
+    if (!initialize() || !hrt().fn_adamw) return false;
+    float ss = lr / (1.0f - std::pow(b1, static_cast<float>(step)));
+    float isb2 = 1.0f / std::sqrt(1.0f - std::pow(b2, static_cast<float>(step)));
+    float decay = 1.0f - lr * wd;
+    void* args[] = {&dP, &dG, &dM, &dV, &n, &b1, &b2, &ss, &isb2, &eps, &decay};
+    return hrt().hipModuleLaunchKernel(hrt().fn_adamw, (n + 255) / 256, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr) == 0;
 }
 
 void sync() {

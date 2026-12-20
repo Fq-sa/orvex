@@ -15,6 +15,7 @@ add_library(orvex_core STATIC
     src/backend_gpu_ext.cpp
     src/tensor.cpp
     src/io.cpp
+    src/hf_loader.cpp
     src/distributed.cpp
     src/vision.cpp
 )

@@ -89,6 +89,10 @@ void fused_split_swiglu_f16(const orvx_buffer_t& gate_up_f16, const orvx_buffer_
 
 void add_f16(const orvx_buffer_t& a_f16, const orvx_buffer_t& b_f16, const orvx_buffer_t& out_f16, size_t n);
 
+void gelu_f32(const orvx_buffer_t& x, const orvx_buffer_t& out, size_t n);
+void layer_norm_f32(const orvx_buffer_t& x, const orvx_buffer_t& gamma, const orvx_buffer_t& beta,
+                    const orvx_buffer_t& out, int rows, int cols, float eps = 1e-5f);
+
 void apply_rope_f32(const orvx_buffer_t& x, int seq_len, int num_heads, int head_dim, float theta = 10000.0f);
 void apply_rope_backward_f32(const orvx_buffer_t& dx, int seq_len, int num_heads, int head_dim, float theta = 10000.0f);
 
@@ -158,6 +162,10 @@ bool compile_and_launch_jit(const KernelCodegen::GeneratedKernel& kernel,
                             void* dev_output, uint32_t num_elements);
 bool matmul_f32(void* dA, void* dB, void* dC, int M, int N, int K);
 bool fused_swiglu_f32(void* dGate, void* dUp, void* dOut, uint32_t n);
+bool rms_norm_f32(void* dX, void* dW, void* dOut, int rows, int cols, float eps = 1e-6f);
+bool causal_attention_f32(void* dQ, void* dK, void* dV, void* dO, int seq_len, int num_heads, int head_dim);
+bool cross_entropy_f32(void* dLogits, void* dTargets, void* dLoss, void* dLogitsGrad, int rows, int vocab);
+bool fused_adamw_f32(void* dP, void* dG, void* dM, void* dV, uint32_t n, float lr, float b1, float b2, float eps, float wd, int step);
 void sync();
 }
 
@@ -174,6 +182,10 @@ bool compile_and_launch_jit(const KernelCodegen::GeneratedKernel& kernel,
                             void* dev_output, uint32_t num_elements);
 bool matmul_f32(void* dA, void* dB, void* dC, int M, int N, int K);
 bool fused_swiglu_f32(void* dGate, void* dUp, void* dOut, uint32_t n);
+bool rms_norm_f32(void* dX, void* dW, void* dOut, int rows, int cols, float eps = 1e-6f);
+bool causal_attention_f32(void* dQ, void* dK, void* dV, void* dO, int seq_len, int num_heads, int head_dim);
+bool cross_entropy_f32(void* dLogits, void* dTargets, void* dLoss, void* dLogitsGrad, int rows, int vocab);
+bool fused_adamw_f32(void* dP, void* dG, void* dM, void* dV, uint32_t n, float lr, float b1, float b2, float eps, float wd, int step);
 void sync();
 }
 

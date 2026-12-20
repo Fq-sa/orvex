@@ -1,9 +1,12 @@
 #include "orvex/distributed.hpp"
+#include "orvex/hf_loader.hpp"
 #include "orvex/io.hpp"
 #include "orvex/tensor.hpp"
 #include "orvex/vision.hpp"
 
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <thread>
@@ -207,6 +210,56 @@ int main() {
         }
         check("End-to-End Vision CNN Training (Loss Drop)", (loss1 < loss0 * 0.2f) ? 0.0 : 1.0, 0.0);
         std::cout << "  Vision CNN Loss: " << std::setprecision(4) << loss0 << " -> " << loss1 << "\n";
+    }
+
+    {
+        std::string hf_dir = "/tmp/orvex_hf_test";
+        std::filesystem::create_directories(hf_dir);
+        {
+            std::ofstream cf(hf_dir + "/config.json");
+            cf << "{\"model_type\":\"qwen2\",\"hidden_size\":128,\"intermediate_size\":512,"
+                  "\"num_hidden_layers\":4,\"num_attention_heads\":4,\"num_key_value_heads\":2,"
+                  "\"vocab_size\":1024,\"rms_norm_eps\":1e-6,\"rope_theta\":100000.0}";
+        }
+        {
+            std::ofstream tf(hf_dir + "/tokenizer.json");
+            tf << "{\"model\":{\"vocab\":{\"o\":0,\"r\":1,\"v\":2,\"e\":3,\"x\":4,\"or\":5,\"ve\":6,\"orve\":7,\"orvex\":8},"
+                  "\"merges\":[\"o r\",\"v e\",\"or ve\",\"orve x\"]}}";
+        }
+        Tensor tw = Tensor::randn({128, 128}, 88, 0.2f, false, true);
+        io::save_safetensors(hf_dir + "/model.safetensors", {{"model.layers.0.self_attn.q_proj.weight", tw}});
+
+        hf::LoadedModel lm;
+        bool ok_load = hf::load_pretrained_dir(hf_dir, lm);
+        hf::BPETokenizer bpe;
+        bool ok_bpe = bpe.load(hf_dir + "/tokenizer.json");
+        auto ids = bpe.encode("orvex");
+        std::string dec = bpe.decode(ids);
+
+        check("HF Pretrained Dir (config + safetensors)", (ok_load && lm.config.hidden_size == 128 && lm.config.num_key_value_heads == 2) ? 0.0 : 1.0, 0.0);
+        check("HF BPE Tokenizer (merges encode/decode)", (ok_bpe && ids.size() == 1 && ids[0] == 8 && dec == "orvex") ? 0.0 : 1.0, 0.0);
+    }
+
+    if (metal::initialize()) {
+        Tensor X = Tensor::randn({8, 64}, 77, 0.6f);
+        Tensor G = Tensor::randn({64}, 78, 0.5f);
+        Tensor B = Tensor::randn({64}, 79, 0.5f);
+
+        RooflineRouter::set_policy(ORVX_BACKEND_CPU);
+        Tensor ln_c = nn::layer_norm(X, G, B);
+        Tensor ge_c = nn::gelu(X);
+
+        RooflineRouter::set_policy(ORVX_BACKEND_METAL);
+        Tensor ln_m = nn::layer_norm(X, G, B);
+        Tensor ge_m = nn::gelu(X);
+
+        double eln = 0.0, ege = 0.0;
+        for (size_t i = 0; i < X.numel(); ++i) {
+            eln = std::max(eln, std::fabs(static_cast<double>(ln_c.data()[i]) - ln_m.data()[i]));
+            ege = std::max(ege, std::fabs(static_cast<double>(ge_c.data()[i]) - ge_m.data()[i]));
+        }
+        check("Metal 4 GPU LayerNorm vs CPU", eln, 1e-5);
+        check("Metal 4 GPU GELU vs CPU", ege, 1e-5);
     }
 
     std::cout << "SUMMARY: " << g_pass << " PASSED, " << g_fail << " FAILED\n";
