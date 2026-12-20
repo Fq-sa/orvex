@@ -79,6 +79,7 @@ bool is_grad_enabled();
 Tensor matmul(const Tensor& A, const Tensor& B);
 Tensor rms_norm(const Tensor& x, const Tensor& weight, float eps = 1e-6f);
 Tensor fused_swiglu(const Tensor& gate, const Tensor& up);
+Tensor fused_split_swiglu(const Tensor& gate_up);
 Tensor apply_rope(const Tensor& x, int num_heads, float theta = 10000.0f);
 Tensor causal_attention(const Tensor& Q, const Tensor& K, const Tensor& V, int num_heads);
 Tensor cross_entropy(const Tensor& logits, const std::vector<int32_t>& targets, float* scalar_loss_out = nullptr);

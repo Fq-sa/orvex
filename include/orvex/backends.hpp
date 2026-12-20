@@ -80,6 +80,22 @@ void matmul_f32(const orvx_buffer_t& A, const orvx_buffer_t& B, const orvx_buffe
                 int M, int N, int K, bool transA = false, bool transB = false,
                 float beta = 0.0f);
 
+void matmul_f16_native(const orvx_buffer_t& A_f16, const orvx_buffer_t& B_f16, const orvx_buffer_t& C_f16,
+                       int M, int N, int K, bool transA = false, bool transB = false,
+                       float beta = 0.0f);
+
+void fused_split_swiglu_f16(const orvx_buffer_t& gate_up_f16, const orvx_buffer_t& out_f16,
+                            int rows, int hidden_dim);
+
+void add_f16(const orvx_buffer_t& a_f16, const orvx_buffer_t& b_f16, const orvx_buffer_t& out_f16, size_t n);
+
+void apply_rope_f32(const orvx_buffer_t& x, int seq_len, int num_heads, int head_dim, float theta = 10000.0f);
+void apply_rope_backward_f32(const orvx_buffer_t& dx, int seq_len, int num_heads, int head_dim, float theta = 10000.0f);
+
+void fused_split_swiglu_f32(const orvx_buffer_t& gate_up, const orvx_buffer_t& out, int rows, int hidden_dim);
+void fused_split_swiglu_backward_f32(const orvx_buffer_t& gate_up, const orvx_buffer_t& dy,
+                                     const orvx_buffer_t& dgate_up, int rows, int hidden_dim);
+
 void matmul_q4_f32(const orvx_buffer_t& A_f32, const orvx_buffer_t& B_q4_packed,
                    const orvx_buffer_t& B_scales_f16, const orvx_buffer_t& C_f32,
                    int M, int N, int K);

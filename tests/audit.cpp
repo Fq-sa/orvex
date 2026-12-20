@@ -249,6 +249,54 @@ int main() {
         check("GRPO Clipped+KL Backward vs Finite-Diff", fd_err, 5e-4);
     }
 
+    {
+        constexpr int S = 8, H = 4, D = 16, DM = H * D;
+        Tensor X = Tensor::randn({S, DM}, 90, 0.5f, true);
+        Tensor W = Tensor::randn({DM, 8}, 91, 0.3f, false);
+        std::vector<int32_t> tgt(S, 3);
+
+        RooflineRouter::set_policy(ORVX_BACKEND_CPU);
+        X.zero_grad();
+        Tensor rc = apply_rope(X, H);
+        cross_entropy(matmul(rc, W), tgt).backward();
+        std::vector<float> y_c(rc.data(), rc.data() + S * DM);
+        std::vector<float> dx_c(X.grad(), X.grad() + S * DM);
+
+        RooflineRouter::set_policy(ORVX_BACKEND_METAL);
+        X.zero_grad();
+        metal::begin_graph();
+        Tensor rm = apply_rope(X, H);
+        cross_entropy(matmul(rm, W), tgt).backward();
+        metal::end_graph_and_sync();
+
+        check("GPU RoPE Forward (Metal vs CPU)", max_diff(rm.data(), y_c.data(), S * DM), 1e-5);
+        check("GPU RoPE Backward (Metal vs CPU)", max_diff(X.grad(), dx_c.data(), S * DM), 1e-5);
+    }
+
+    {
+        constexpr int R = 16, H = 64;
+        Tensor GU = Tensor::randn({R, H * 2}, 95, 0.6f, true);
+        Tensor W = Tensor::randn({H, 8}, 96, 0.2f, false);
+        std::vector<int32_t> tgt(R, 1);
+
+        RooflineRouter::set_policy(ORVX_BACKEND_CPU);
+        GU.zero_grad();
+        Tensor oc = fused_split_swiglu(GU);
+        cross_entropy(matmul(oc, W), tgt).backward();
+        std::vector<float> y_c(oc.data(), oc.data() + R * H);
+        std::vector<float> dgu_c(GU.grad(), GU.grad() + R * H * 2);
+
+        RooflineRouter::set_policy(ORVX_BACKEND_METAL);
+        GU.zero_grad();
+        metal::begin_graph();
+        Tensor om = fused_split_swiglu(GU);
+        cross_entropy(matmul(om, W), tgt).backward();
+        metal::end_graph_and_sync();
+
+        check("Fused Split-SwiGLU Forward (Metal vs CPU)", max_diff(om.data(), y_c.data(), R * H), 1e-5);
+        check("Fused Split-SwiGLU Backward (Metal vs CPU)", max_diff(GU.grad(), dgu_c.data(), R * H * 2), 1e-5);
+    }
+
     std::cout << "SUMMARY: " << g_passed << " PASSED, " << g_failed << " FAILED\n";
     return g_failed == 0 ? 0 : 1;
 }

@@ -226,24 +226,80 @@ Tensor fused_swiglu(const Tensor& gate, const Tensor& up) {
     return out;
 }
 
+Tensor fused_split_swiglu(const Tensor& gate_up) {
+    const int rows = static_cast<int>(gate_up.shape()[0]);
+    const int hidden = static_cast<int>(gate_up.shape()[1]) / 2;
+    bool req = is_grad_enabled() && gate_up.requires_grad();
+    Tensor out = Tensor::empty({rows, hidden}, req, false);
+    bool use_gpu = metal::in_graph() || (RooflineRouter::get_policy() == ORVX_BACKEND_METAL && metal::is_available());
+    if (use_gpu) {
+        metal::fused_split_swiglu_f32(gate_up.buffer(), out.buffer(), rows, hidden);
+    } else {
+        for (int r = 0; r < rows; ++r) {
+            const float* src = gate_up.data() + static_cast<size_t>(r) * (hidden * 2);
+            float* dst = out.data() + static_cast<size_t>(r) * hidden;
+            cpu::fused_swiglu_f32(src, src + hidden, dst, hidden);
+        }
+    }
+    if (req) {
+        auto gu_impl = gate_up.impl();
+        auto o_impl = out.impl();
+        o_impl->parents = {gu_impl};
+        o_impl->backward_fn = [gu_impl, o_impl, rows, hidden]() {
+            bool gpu = metal::in_graph() || (RooflineRouter::get_policy() == ORVX_BACKEND_METAL && metal::is_available());
+            gu_impl->ensure_grad();
+            if (gpu) {
+                metal::fused_split_swiglu_backward_f32(gu_impl->data, o_impl->grad, gu_impl->grad, rows, hidden);
+            } else {
+                std::vector<float> dg(hidden), du(hidden);
+                for (int r = 0; r < rows; ++r) {
+                    const float* src = gu_impl->ptr() + static_cast<size_t>(r) * (hidden * 2);
+                    const float* dy = o_impl->grad_ptr() + static_cast<size_t>(r) * hidden;
+                    float* drow = gu_impl->grad_ptr() + static_cast<size_t>(r) * (hidden * 2);
+                    cpu::fused_swiglu_backward_f32(src, src + hidden, dy, dg.data(), du.data(), hidden);
+                    cpu::add_inplace_f32(drow, dg.data(), hidden);
+                    cpu::add_inplace_f32(drow + hidden, du.data(), hidden);
+                }
+            }
+        };
+    }
+    return out;
+}
+
 Tensor apply_rope(const Tensor& x, int num_heads, float theta) {
     const int seq_len = static_cast<int>(x.shape()[0]);
     const int d_model = static_cast<int>(x.shape()[1]);
     const int head_dim = d_model / num_heads;
     bool req = is_grad_enabled() && x.requires_grad();
     Tensor out = Tensor::empty(x.shape(), req, false);
-    std::memcpy(out.data(), x.data(), x.numel() * sizeof(float));
-    cpu::apply_rope_f32(out.data(), seq_len, num_heads, head_dim, theta);
+    bool use_gpu = metal::in_graph() || (RooflineRouter::get_policy() == ORVX_BACKEND_METAL && metal::is_available());
+    if (use_gpu && (x.numel() & 3) == 0) {
+        metal::zero_f32(out.buffer(), x.numel());
+        metal::add_inplace_f32(out.buffer(), x.buffer(), x.numel());
+        metal::apply_rope_f32(out.buffer(), seq_len, num_heads, head_dim, theta);
+    } else {
+        std::memcpy(out.data(), x.data(), x.numel() * sizeof(float));
+        cpu::apply_rope_f32(out.data(), seq_len, num_heads, head_dim, theta);
+    }
     if (req) {
         auto x_impl = x.impl();
         auto o_impl = out.impl();
         o_impl->parents = {x_impl};
         o_impl->backward_fn = [x_impl, o_impl, seq_len, num_heads, head_dim, theta]() {
+            bool gpu = metal::in_graph() || (RooflineRouter::get_policy() == ORVX_BACKEND_METAL && metal::is_available());
             x_impl->ensure_grad();
-            auto tmp = scratch_arena().allocate(o_impl->numel * sizeof(float));
-            std::memcpy(tmp.host_ptr, o_impl->grad_ptr(), o_impl->numel * sizeof(float));
-            cpu::apply_rope_backward_f32(static_cast<float*>(tmp.host_ptr), seq_len, num_heads, head_dim, theta);
-            cpu::add_inplace_f32(x_impl->grad_ptr(), static_cast<const float*>(tmp.host_ptr), x_impl->numel);
+            if (gpu && (o_impl->numel & 3) == 0) {
+                auto tmp = scratch_arena().allocate(o_impl->numel * sizeof(float));
+                metal::zero_f32(tmp, o_impl->numel);
+                metal::add_inplace_f32(tmp, o_impl->grad, o_impl->numel);
+                metal::apply_rope_backward_f32(tmp, seq_len, num_heads, head_dim, theta);
+                metal::add_inplace_f32(x_impl->grad, tmp, x_impl->numel);
+            } else {
+                auto tmp = scratch_arena().allocate(o_impl->numel * sizeof(float));
+                std::memcpy(tmp.host_ptr, o_impl->grad_ptr(), o_impl->numel * sizeof(float));
+                cpu::apply_rope_backward_f32(static_cast<float*>(tmp.host_ptr), seq_len, num_heads, head_dim, theta);
+                cpu::add_inplace_f32(x_impl->grad_ptr(), static_cast<const float*>(tmp.host_ptr), x_impl->numel);
+            }
         };
     }
     return out;

@@ -585,6 +585,133 @@ kernel void orvex_q4_gemm_bwd_dx_f32(
     }
     dX[row * p.K + k] += acc;
 }
+
+kernel void orvex_f32_to_f16_vec4(
+    device const float4* src [[buffer(0)]],
+    device half4* dst [[buffer(1)]],
+    constant uint& n4 [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= n4) return;
+    dst[gid] = half4(src[gid]);
+}
+
+kernel void orvex_f16_to_f32_vec4(
+    device const half4* src [[buffer(0)]],
+    device float4* dst [[buffer(1)]],
+    constant uint& n4 [[buffer(2)]],
+    constant float& beta [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= n4) return;
+    float4 v = float4(src[gid]);
+    if (beta != 0.0f) dst[gid] = fma(float4(beta), dst[gid], v);
+    else dst[gid] = v;
+}
+
+struct RopeParams {
+    uint seq_len;
+    uint num_heads;
+    uint head_dim;
+    float theta;
+    uint inverse;
+};
+
+kernel void orvex_rope_f32(
+    device float* x [[buffer(0)]],
+    constant RopeParams& p [[buffer(1)]],
+    uint3 gid [[thread_position_in_grid]])
+{
+    uint half_d = p.head_dim >> 1;
+    uint i = gid.x;
+    uint h = gid.y;
+    uint pos = gid.z;
+    if (i >= half_d || h >= p.num_heads || pos >= p.seq_len) return;
+
+    uint d_model = p.num_heads * p.head_dim;
+    device float* ptr = x + pos * d_model + h * p.head_dim;
+    float freq = pow(p.theta, -2.0f * float(i) / float(p.head_dim));
+    float angle = float(pos) * freq;
+    float cs = cos(angle);
+    float sn = sin(angle);
+    float x0 = ptr[i];
+    float x1 = ptr[i + half_d];
+    if (p.inverse) {
+        ptr[i]          =  x0 * cs + x1 * sn;
+        ptr[i + half_d] = -x0 * sn + x1 * cs;
+    } else {
+        ptr[i]          = x0 * cs - x1 * sn;
+        ptr[i + half_d] = x0 * sn + x1 * cs;
+    }
+}
+
+struct SplitSwigluParams {
+    uint rows;
+    uint hidden;
+};
+
+kernel void orvex_split_swiglu_f32(
+    device const float* gate_up [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant SplitSwigluParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint c = gid.x;
+    uint r = gid.y;
+    if (r >= p.rows || c >= p.hidden) return;
+    device const float* row = gate_up + r * (p.hidden << 1);
+    float g = row[c];
+    float u = row[c + p.hidden];
+    out[r * p.hidden + c] = (g / (1.0f + exp(-g))) * u;
+}
+
+kernel void orvex_split_swiglu_bwd_f32(
+    device const float* gate_up [[buffer(0)]],
+    device const float* dy [[buffer(1)]],
+    device float* dgate_up [[buffer(2)]],
+    constant SplitSwigluParams& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint c = gid.x;
+    uint r = gid.y;
+    if (r >= p.rows || c >= p.hidden) return;
+    uint stride = p.hidden << 1;
+    device const float* row = gate_up + r * stride;
+    device float* drow = dgate_up + r * stride;
+    float g = row[c];
+    float u = row[c + p.hidden];
+    float d = dy[r * p.hidden + c];
+    float sig = 1.0f / (1.0f + exp(-g));
+    float silu = g * sig;
+    float dsilu = sig * (1.0f + g * (1.0f - sig));
+    drow[c]            += d * u * dsilu;
+    drow[c + p.hidden] += d * silu;
+}
+kernel void orvex_split_swiglu_f16(
+    device const half* gate_up [[buffer(0)]],
+    device half* out [[buffer(1)]],
+    constant SplitSwigluParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint c = gid.x;
+    uint r = gid.y;
+    if (r >= p.rows || c >= p.hidden) return;
+    device const half* row = gate_up + r * (p.hidden << 1);
+    float g = float(row[c]);
+    float u = float(row[c + p.hidden]);
+    out[r * p.hidden + c] = half((g / (1.0f + exp(-g))) * u);
+}
+
+kernel void orvex_add_f16_vec4(
+    device const half4* a [[buffer(0)]],
+    device const half4* b [[buffer(1)]],
+    device half4* out [[buffer(2)]],
+    constant uint& n4 [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= n4) return;
+    out[gid] = a[gid] + b[gid];
+}
 )";
 
 struct MetalState {
@@ -609,6 +736,13 @@ struct MetalState {
     id<MTLComputePipelineState> pso_adamw = nil;
     id<MTLComputePipelineState> pso_q4_gemm = nil;
     id<MTLComputePipelineState> pso_q4_bwd_dx = nil;
+    id<MTLComputePipelineState> pso_f32_to_f16 = nil;
+    id<MTLComputePipelineState> pso_f16_to_f32 = nil;
+    id<MTLComputePipelineState> pso_rope = nil;
+    id<MTLComputePipelineState> pso_split_swiglu = nil;
+    id<MTLComputePipelineState> pso_split_swiglu_bwd = nil;
+    id<MTLComputePipelineState> pso_split_swiglu_f16 = nil;
+    id<MTLComputePipelineState> pso_add_f16 = nil;
 
     std::unordered_map<uint64_t, void*> jit_cache;
 
@@ -719,6 +853,13 @@ bool initialize() {
         st.pso_adamw = make_pso(st.builtin_lib, @"orvex_fused_adamw_vec4");
         st.pso_q4_gemm = make_pso(st.builtin_lib, @"orvex_q4_gemm_simd_f32");
         st.pso_q4_bwd_dx = make_pso(st.builtin_lib, @"orvex_q4_gemm_bwd_dx_f32");
+        st.pso_f32_to_f16 = make_pso(st.builtin_lib, @"orvex_f32_to_f16_vec4");
+        st.pso_f16_to_f32 = make_pso(st.builtin_lib, @"orvex_f16_to_f32_vec4");
+        st.pso_rope = make_pso(st.builtin_lib, @"orvex_rope_f32");
+        st.pso_split_swiglu = make_pso(st.builtin_lib, @"orvex_split_swiglu_f32");
+        st.pso_split_swiglu_bwd = make_pso(st.builtin_lib, @"orvex_split_swiglu_bwd_f32");
+        st.pso_split_swiglu_f16 = make_pso(st.builtin_lib, @"orvex_split_swiglu_f16");
+        st.pso_add_f16 = make_pso(st.builtin_lib, @"orvex_add_f16_vec4");
 
         st.available = (st.pso_rms != nil && st.pso_attn_fwd != nil && st.pso_ce != nil && st.pso_q4_gemm != nil);
     }
@@ -835,15 +976,15 @@ void matmul_f32(const orvx_buffer_t& A, const orvx_buffer_t& B, const orvx_buffe
                 int M, int N, int K, bool transA, bool transB, float beta) {
     if (!is_available()) return;
     auto& st = state();
+    NSUInteger rowsA = transA ? K : M, colsA = transA ? M : K;
+    NSUInteger rowsB = transB ? N : K, colsB = transB ? K : N;
+
     @autoreleasepool {
         id<MTLBuffer> bA = nil, bB = nil, bC = nil;
         NSUInteger oA = 0, oB = 0, oC = 0;
         resolve_mtl(A, bA, oA);
         resolve_mtl(B, bB, oB);
         resolve_mtl(C, bC, oC);
-
-        NSUInteger rowsA = transA ? K : M, colsA = transA ? M : K;
-        NSUInteger rowsB = transB ? N : K, colsB = transB ? K : N;
 
         MPSMatrixDescriptor* descA = [MPSMatrixDescriptor matrixDescriptorWithRows:rowsA columns:colsA rowBytes:colsA * sizeof(float) dataType:MPSDataTypeFloat32];
         MPSMatrixDescriptor* descB = [MPSMatrixDescriptor matrixDescriptorWithRows:rowsB columns:colsB rowBytes:colsB * sizeof(float) dataType:MPSDataTypeFloat32];
@@ -875,6 +1016,155 @@ void matmul_f32(const orvx_buffer_t& A, const orvx_buffer_t& B, const orvx_buffe
             [cb commit];
             [cb waitUntilCompleted];
         }
+    }
+}
+
+void matmul_f16_native(const orvx_buffer_t& A_f16, const orvx_buffer_t& B_f16, const orvx_buffer_t& C_f16,
+                       int M, int N, int K, bool transA, bool transB, float beta) {
+    if (!is_available()) return;
+    auto& st = state();
+    NSUInteger rowsA = transA ? K : M, colsA = transA ? M : K;
+    NSUInteger rowsB = transB ? N : K, colsB = transB ? K : N;
+
+    @autoreleasepool {
+        id<MTLBuffer> bA = nil, bB = nil, bC = nil;
+        NSUInteger oA = 0, oB = 0, oC = 0;
+        resolve_mtl(A_f16, bA, oA);
+        resolve_mtl(B_f16, bB, oB);
+        resolve_mtl(C_f16, bC, oC);
+
+        MPSMatrixDescriptor* descA = [MPSMatrixDescriptor matrixDescriptorWithRows:rowsA columns:colsA rowBytes:colsA * 2 dataType:MPSDataTypeFloat16];
+        MPSMatrixDescriptor* descB = [MPSMatrixDescriptor matrixDescriptorWithRows:rowsB columns:colsB rowBytes:colsB * 2 dataType:MPSDataTypeFloat16];
+        MPSMatrixDescriptor* descC = [MPSMatrixDescriptor matrixDescriptorWithRows:M columns:N rowBytes:N * 2 dataType:MPSDataTypeFloat16];
+
+        MPSMatrix* mA = [[MPSMatrix alloc] initWithBuffer:bA offset:oA descriptor:descA];
+        MPSMatrix* mB = [[MPSMatrix alloc] initWithBuffer:bB offset:oB descriptor:descB];
+        MPSMatrix* mC = [[MPSMatrix alloc] initWithBuffer:bC offset:oC descriptor:descC];
+
+        MPSMatrixMultiplication* mm = [[MPSMatrixMultiplication alloc]
+            initWithDevice:st.device
+             transposeLeft:transA ? YES : NO
+            transposeRight:transB ? YES : NO
+                resultRows:M
+             resultColumns:N
+           interiorColumns:K
+                     alpha:1.0
+                      beta:static_cast<double>(beta)];
+
+        if (st.graph_active) {
+            if (st.graph_enc) {
+                [st.graph_enc endEncoding];
+                st.graph_enc = nil;
+            }
+            [mm encodeToCommandBuffer:st.graph_cb leftMatrix:mA rightMatrix:mB resultMatrix:mC];
+        } else {
+            id<MTLCommandBuffer> cb = [st.queue commandBuffer];
+            [mm encodeToCommandBuffer:cb leftMatrix:mA rightMatrix:mB resultMatrix:mC];
+            [cb commit];
+            [cb waitUntilCompleted];
+        }
+    }
+}
+
+void fused_split_swiglu_f16(const orvx_buffer_t& gate_up_f16, const orvx_buffer_t& out_f16,
+                            int rows, int hidden_dim) {
+    if (!is_available()) return;
+    @autoreleasepool {
+        EncoderScope scope;
+        [scope.enc setComputePipelineState:state().pso_split_swiglu_f16];
+        id<MTLBuffer> bg = nil, bo = nil; NSUInteger og = 0, oo = 0;
+        resolve_mtl(gate_up_f16, bg, og); resolve_mtl(out_f16, bo, oo);
+        struct { uint32_t rows, hidden; } p = { static_cast<uint32_t>(rows), static_cast<uint32_t>(hidden_dim) };
+        [scope.enc setBuffer:bg offset:og atIndex:0];
+        [scope.enc setBuffer:bo offset:oo atIndex:1];
+        [scope.enc setBytes:&p length:sizeof(p) atIndex:2];
+        [scope.enc dispatchThreads:MTLSizeMake(hidden_dim, rows, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    }
+}
+
+void add_f16(const orvx_buffer_t& a_f16, const orvx_buffer_t& b_f16, const orvx_buffer_t& out_f16, size_t n) {
+    if (!is_available() || (n & 3) != 0) return;
+    @autoreleasepool {
+        EncoderScope scope;
+        [scope.enc setComputePipelineState:state().pso_add_f16];
+        id<MTLBuffer> ba = nil, bb = nil, bo = nil; NSUInteger oa = 0, ob = 0, oo = 0;
+        resolve_mtl(a_f16, ba, oa); resolve_mtl(b_f16, bb, ob); resolve_mtl(out_f16, bo, oo);
+        uint32_t n4 = static_cast<uint32_t>(n / 4);
+        [scope.enc setBuffer:ba offset:oa atIndex:0];
+        [scope.enc setBuffer:bb offset:ob atIndex:1];
+        [scope.enc setBuffer:bo offset:oo atIndex:2];
+        [scope.enc setBytes:&n4 length:sizeof(n4) atIndex:3];
+        [scope.enc dispatchThreads:MTLSizeMake(n4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+}
+
+void apply_rope_f32(const orvx_buffer_t& x, int seq_len, int num_heads, int head_dim, float theta) {
+    if (!is_available()) return;
+    @autoreleasepool {
+        EncoderScope scope;
+        [scope.enc setComputePipelineState:state().pso_rope];
+        id<MTLBuffer> bx = nil; NSUInteger ox = 0;
+        resolve_mtl(x, bx, ox);
+        struct { uint32_t seq_len, num_heads, head_dim; float theta; uint32_t inverse; } p = {
+            static_cast<uint32_t>(seq_len), static_cast<uint32_t>(num_heads),
+            static_cast<uint32_t>(head_dim), theta, 0u
+        };
+        [scope.enc setBuffer:bx offset:ox atIndex:0];
+        [scope.enc setBytes:&p length:sizeof(p) atIndex:1];
+        uint32_t half_d = static_cast<uint32_t>(head_dim / 2);
+        [scope.enc dispatchThreads:MTLSizeMake(half_d, num_heads, seq_len)
+             threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(half_d, 32), 1, 1)];
+    }
+}
+
+void apply_rope_backward_f32(const orvx_buffer_t& dx, int seq_len, int num_heads, int head_dim, float theta) {
+    if (!is_available()) return;
+    @autoreleasepool {
+        EncoderScope scope;
+        [scope.enc setComputePipelineState:state().pso_rope];
+        id<MTLBuffer> bx = nil; NSUInteger ox = 0;
+        resolve_mtl(dx, bx, ox);
+        struct { uint32_t seq_len, num_heads, head_dim; float theta; uint32_t inverse; } p = {
+            static_cast<uint32_t>(seq_len), static_cast<uint32_t>(num_heads),
+            static_cast<uint32_t>(head_dim), theta, 1u
+        };
+        [scope.enc setBuffer:bx offset:ox atIndex:0];
+        [scope.enc setBytes:&p length:sizeof(p) atIndex:1];
+        uint32_t half_d = static_cast<uint32_t>(head_dim / 2);
+        [scope.enc dispatchThreads:MTLSizeMake(half_d, num_heads, seq_len)
+             threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(half_d, 32), 1, 1)];
+    }
+}
+
+void fused_split_swiglu_f32(const orvx_buffer_t& gate_up, const orvx_buffer_t& out, int rows, int hidden_dim) {
+    if (!is_available()) return;
+    @autoreleasepool {
+        EncoderScope scope;
+        [scope.enc setComputePipelineState:state().pso_split_swiglu];
+        id<MTLBuffer> bg = nil, bo = nil; NSUInteger og = 0, oo = 0;
+        resolve_mtl(gate_up, bg, og); resolve_mtl(out, bo, oo);
+        struct { uint32_t rows, hidden; } p = { static_cast<uint32_t>(rows), static_cast<uint32_t>(hidden_dim) };
+        [scope.enc setBuffer:bg offset:og atIndex:0];
+        [scope.enc setBuffer:bo offset:oo atIndex:1];
+        [scope.enc setBytes:&p length:sizeof(p) atIndex:2];
+        [scope.enc dispatchThreads:MTLSizeMake(hidden_dim, rows, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    }
+}
+
+void fused_split_swiglu_backward_f32(const orvx_buffer_t& gate_up, const orvx_buffer_t& dy,
+                                     const orvx_buffer_t& dgate_up, int rows, int hidden_dim) {
+    if (!is_available()) return;
+    @autoreleasepool {
+        EncoderScope scope;
+        [scope.enc setComputePipelineState:state().pso_split_swiglu_bwd];
+        id<MTLBuffer> bg = nil, bdy = nil, bdg = nil; NSUInteger og = 0, ody = 0, odg = 0;
+        resolve_mtl(gate_up, bg, og); resolve_mtl(dy, bdy, ody); resolve_mtl(dgate_up, bdg, odg);
+        struct { uint32_t rows, hidden; } p = { static_cast<uint32_t>(rows), static_cast<uint32_t>(hidden_dim) };
+        [scope.enc setBuffer:bg offset:og atIndex:0];
+        [scope.enc setBuffer:bdy offset:ody atIndex:1];
+        [scope.enc setBuffer:bdg offset:odg atIndex:2];
+        [scope.enc setBytes:&p length:sizeof(p) atIndex:3];
+        [scope.enc dispatchThreads:MTLSizeMake(hidden_dim, rows, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
     }
 }
 

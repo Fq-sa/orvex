@@ -40,3 +40,7 @@ target_compile_options(orvex-train PRIVATE -O3 -ffast-math -mcpu=native)
 add_executable(orvex-audit tests/audit.cpp)
 target_link_libraries(orvex-audit PRIVATE orvex_core)
 target_compile_options(orvex-audit PRIVATE -O3 -ffast-math -mcpu=native)
+
+add_executable(orvex-speed benchmarks/bench_speed.cpp)
+target_link_libraries(orvex-speed PRIVATE orvex_core)
+target_compile_options(orvex-speed PRIVATE -O3 -ffast-math -mcpu=native)
