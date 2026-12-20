@@ -56,3 +56,7 @@ target_compile_options(orvex-quality PRIVATE -O3 -ffast-math -mcpu=native)
 add_executable(orvex-ecosystem-audit tests/ecosystem_audit.cpp)
 target_link_libraries(orvex-ecosystem-audit PRIVATE orvex_core)
 target_compile_options(orvex-ecosystem-audit PRIVATE -O3 -ffast-math -mcpu=native)
+
+add_executable(orvex-stress-300 tests/stress_300.cpp src/c_api.cpp)
+target_link_libraries(orvex-stress-300 PRIVATE orvex_core)
+target_compile_options(orvex-stress-300 PRIVATE -O3 -ffast-math -mcpu=native)

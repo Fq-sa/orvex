@@ -2,6 +2,14 @@ import subprocess
 from pathlib import Path
 import numpy as np
 
+def _unbroadcast(grad, shape):
+    while grad.ndim > len(shape):
+        grad = grad.sum(axis=0)
+    for i, dim in enumerate(shape):
+        if dim == 1 and grad.shape[i] != 1:
+            grad = grad.sum(axis=i, keepdims=True)
+    return grad
+
 class Tensor:
     def __init__(self, data, requires_grad=False, _children=(), _op=""):
         self.data = np.ascontiguousarray(data, dtype=np.float32)
@@ -24,9 +32,9 @@ class Tensor:
         out = Tensor(self.data + other.data, self.requires_grad or other.requires_grad, (self, other), "add")
         def _bwd():
             if self.requires_grad:
-                self.grad += out.grad
+                self.grad += _unbroadcast(out.grad, self.shape)
             if other.requires_grad:
-                other.grad += out.grad
+                other.grad += _unbroadcast(out.grad, other.shape)
         out._backward = _bwd
         return out
 
@@ -35,9 +43,35 @@ class Tensor:
         out = Tensor(self.data * other.data, self.requires_grad or other.requires_grad, (self, other), "mul")
         def _bwd():
             if self.requires_grad:
-                self.grad += other.data * out.grad
+                self.grad += _unbroadcast(other.data * out.grad, self.shape)
             if other.requires_grad:
-                other.grad += self.data * out.grad
+                other.grad += _unbroadcast(self.data * out.grad, other.shape)
+        out._backward = _bwd
+        return out
+
+    def sum(self):
+        out = Tensor(np.array([np.sum(self.data)], dtype=np.float32), self.requires_grad, (self,), "sum")
+        def _bwd():
+            if self.requires_grad:
+                self.grad += np.full_like(self.data, float(out.grad.flat[0]))
+        out._backward = _bwd
+        return out
+
+    def relu(self):
+        out = Tensor(np.maximum(self.data, 0.0), self.requires_grad, (self,), "relu")
+        def _bwd():
+            if self.requires_grad:
+                self.grad += out.grad * (self.data > 0.0).astype(np.float32)
+        out._backward = _bwd
+        return out
+
+    def silu(self):
+        sig = 1.0 / (1.0 + np.exp(-np.clip(self.data, -60.0, 60.0)))
+        out = Tensor(self.data * sig, self.requires_grad, (self,), "silu")
+        def _bwd():
+            if self.requires_grad:
+                dsilu = sig * (1.0 + self.data * (1.0 - sig))
+                self.grad += out.grad * dsilu
         out._backward = _bwd
         return out
 

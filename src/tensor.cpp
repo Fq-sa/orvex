@@ -569,7 +569,7 @@ OrvexSCNO::OrvexSCNO(std::vector<Tensor> params, float lr,
         m_fast_.push_back(mf);
         m_slow_.push_back(ms);
         orvx_buffer_t v{};
-        if (p.shape().size() != 2) {
+        if (!(p.shape().size() == 2 && p.shape()[0] >= 4 && p.shape()[1] >= 4)) {
             v = persistent_arena().allocate(p.numel() * sizeof(float));
             std::memset(v.host_ptr, 0, p.numel() * sizeof(float));
         }

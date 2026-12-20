@@ -190,6 +190,9 @@ kernel void orvex_causal_flash_attn_f32(
     float m_i = -1e30f;
     float l_i = 0.0f;
     float acc = 0.0f;
+    threadgroup float sh[32];
+    threadgroup float sh_res;
+    uint nsimds = (p.head_dim + 31) >> 5;
 
     for (uint j = 0; j <= i; ++j) {
         device const float* kj = K + j * d_model + h * p.head_dim;
@@ -197,15 +200,14 @@ kernel void orvex_causal_flash_attn_f32(
 
         float prod = (tid < p.head_dim) ? (q_val * kj[tid]) : 0.0f;
         float dot = simd_sum(prod);
-        threadgroup float sh[4];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if ((tid & 31) == 0) sh[tid >> 5] = dot;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint nsimds = (p.head_dim + 31) >> 5;
         float score = (tid < nsimds) ? sh[tid] : 0.0f;
         score = simd_sum(score);
-        if (tid == 0) sh[0] = score * p.scale;
+        if (tid == 0) sh_res = score * p.scale;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float s_ij = sh[0];
+        float s_ij = sh_res;
 
         float m_new = max(m_i, s_ij);
         float alpha = exp(m_i - m_new);
@@ -246,19 +248,21 @@ kernel void orvex_causal_flash_attn_bwd_dq_f32(
     float m_i = -1e30f;
     float l_i = 0.0f;
     float o_val = 0.0f;
-    threadgroup float sh[4];
+    threadgroup float sh[32];
+    threadgroup float sh_res;
     uint nsimds = (p.head_dim + 31) >> 5;
 
     for (uint j = 0; j <= i; ++j) {
         device const float* kj = K + j * d_model + h * p.head_dim;
         device const float* vj = V + j * d_model + h * p.head_dim;
         float dot = simd_sum((tid < p.head_dim) ? (q_val * kj[tid]) : 0.0f);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if ((tid & 31) == 0) sh[tid >> 5] = dot;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float sc = simd_sum((tid < nsimds) ? sh[tid] : 0.0f);
-        if (tid == 0) sh[0] = sc * p.scale;
+        if (tid == 0) sh_res = sc * p.scale;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float s_ij = sh[0];
+        float s_ij = sh_res;
 
         float m_new = max(m_i, s_ij);
         float alpha = exp(m_i - m_new);
@@ -270,12 +274,13 @@ kernel void orvex_causal_flash_attn_bwd_dq_f32(
     o_val /= l_i;
 
     float D_part = simd_sum((tid < p.head_dim) ? (do_val * o_val) : 0.0f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if ((tid & 31) == 0) sh[tid >> 5] = D_part;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float D_tot = simd_sum((tid < nsimds) ? sh[tid] : 0.0f);
-    if (tid == 0) sh[0] = D_tot;
+    if (tid == 0) sh_res = D_tot;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float D_i = sh[0];
+    float D_i = sh_res;
 
     float dq_acc = 0.0f;
     for (uint j = 0; j <= i; ++j) {
@@ -286,21 +291,21 @@ kernel void orvex_causal_flash_attn_bwd_dq_f32(
 
         float dot_qk = simd_sum(q_val * k_val);
         float dot_dov = simd_sum(do_val * v_val);
-        if ((tid & 31) == 0) {
-            sh[tid >> 5] = dot_qk;
-        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if ((tid & 31) == 0) sh[tid >> 5] = dot_qk;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float s_tot = simd_sum((tid < nsimds) ? sh[tid] : 0.0f);
-        if (tid == 0) sh[0] = s_tot * p.scale;
+        if (tid == 0) sh_res = s_tot * p.scale;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float p_ij = exp(sh[0] - m_i) / l_i;
+        float p_ij = exp(sh_res - m_i) / l_i;
 
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if ((tid & 31) == 0) sh[tid >> 5] = dot_dov;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float dp_tot = simd_sum((tid < nsimds) ? sh[tid] : 0.0f);
-        if (tid == 0) sh[0] = dp_tot;
+        if (tid == 0) sh_res = dp_tot;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float ds_ij = p_ij * (sh[0] - D_i) * p.scale;
+        float ds_ij = p_ij * (sh_res - D_i) * p.scale;
 
         dq_acc = fma(ds_ij, k_val, dq_acc);
     }
@@ -334,7 +339,8 @@ kernel void orvex_causal_flash_attn_bwd_dkv_f32(
     float v_val = (tid < p.head_dim) ? vj[tid] : 0.0f;
     float dk_acc = 0.0f;
     float dv_acc = 0.0f;
-    threadgroup float sh[4];
+    threadgroup float sh[32];
+    threadgroup float sh_res;
     uint nsimds = (p.head_dim + 31) >> 5;
 
     for (uint i = j; i < p.seq_len; ++i) {
@@ -351,12 +357,13 @@ kernel void orvex_causal_flash_attn_bwd_dkv_f32(
             device const float* kt = K + t * d_model + h * p.head_dim;
             device const float* vt = V + t * d_model + h * p.head_dim;
             float dot = simd_sum((tid < p.head_dim) ? (q_val * kt[tid]) : 0.0f);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             if ((tid & 31) == 0) sh[tid >> 5] = dot;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             float sc = simd_sum((tid < nsimds) ? sh[tid] : 0.0f);
-            if (tid == 0) sh[0] = sc * p.scale;
+            if (tid == 0) sh_res = sc * p.scale;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            float s_it = sh[0];
+            float s_it = sh_res;
             if (t == j) s_ij_target = s_it;
 
             float m_new = max(m_i, s_it);
@@ -371,21 +378,23 @@ kernel void orvex_causal_flash_attn_bwd_dkv_f32(
         float p_ij = exp(s_ij_target - m_i) / l_i;
 
         float D_part = simd_sum((tid < p.head_dim) ? (do_val * o_val) : 0.0f);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if ((tid & 31) == 0) sh[tid >> 5] = D_part;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float D_tot = simd_sum((tid < nsimds) ? sh[tid] : 0.0f);
-        if (tid == 0) sh[0] = D_tot;
+        if (tid == 0) sh_res = D_tot;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float D_i = sh[0];
+        float D_i = sh_res;
 
         float dp_part = simd_sum(do_val * v_val);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if ((tid & 31) == 0) sh[tid >> 5] = dp_part;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float dp_tot = simd_sum((tid < nsimds) ? sh[tid] : 0.0f);
-        if (tid == 0) sh[0] = dp_tot;
+        if (tid == 0) sh_res = dp_tot;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        float ds_ij = p_ij * (sh[0] - D_i) * p.scale;
+        float ds_ij = p_ij * (sh_res - D_i) * p.scale;
         dk_acc = fma(ds_ij, q_val, dk_acc);
         dv_acc = fma(p_ij, do_val, dv_acc);
     }
@@ -1364,7 +1373,14 @@ void rms_norm_backward_f32(const orvx_buffer_t& x, const orvx_buffer_t& weight,
 
 void fused_swiglu_f32(const orvx_buffer_t& gate, const orvx_buffer_t& up,
                       const orvx_buffer_t& out, size_t n) {
-    if (!is_available() || (n & 3) != 0) return;
+    if (!is_available() || (n & 3) != 0) {
+        if (!state().graph_active) {
+            cpu::fused_swiglu_f32(static_cast<const float*>(gate.host_ptr),
+                                  static_cast<const float*>(up.host_ptr),
+                                  static_cast<float*>(out.host_ptr), n);
+        }
+        return;
+    }
     @autoreleasepool {
         EncoderScope scope;
         [scope.enc setComputePipelineState:state().pso_swiglu];
@@ -1515,7 +1531,14 @@ void cross_entropy_f32(const orvx_buffer_t& logits, const orvx_buffer_t& targets
 }
 
 void add_f32(const orvx_buffer_t& a, const orvx_buffer_t& b, const orvx_buffer_t& out, size_t n) {
-    if (!is_available() || (n & 3) != 0) return;
+    if (!is_available() || (n & 3) != 0) {
+        if (!state().graph_active) {
+            cpu::add_f32(static_cast<const float*>(a.host_ptr),
+                         static_cast<const float*>(b.host_ptr),
+                         static_cast<float*>(out.host_ptr), n);
+        }
+        return;
+    }
     @autoreleasepool {
         EncoderScope scope;
         [scope.enc setComputePipelineState:state().pso_add];
@@ -1532,7 +1555,13 @@ void add_f32(const orvx_buffer_t& a, const orvx_buffer_t& b, const orvx_buffer_t
 }
 
 void add_inplace_f32(const orvx_buffer_t& dst, const orvx_buffer_t& src, size_t n) {
-    if (!is_available() || (n & 3) != 0) return;
+    if (!is_available() || (n & 3) != 0) {
+        if (!state().graph_active) {
+            cpu::add_inplace_f32(static_cast<float*>(dst.host_ptr),
+                                 static_cast<const float*>(src.host_ptr), n);
+        }
+        return;
+    }
     @autoreleasepool {
         EncoderScope scope;
         [scope.enc setComputePipelineState:state().pso_add_inplace];
@@ -1548,7 +1577,10 @@ void add_inplace_f32(const orvx_buffer_t& dst, const orvx_buffer_t& src, size_t 
 }
 
 void zero_f32(const orvx_buffer_t& buf, size_t n) {
-    if (!is_available() || (n & 3) != 0) return;
+    if (!is_available() || (n & 3) != 0) {
+        if (!state().graph_active) std::memset(buf.host_ptr, 0, n * sizeof(float));
+        return;
+    }
     @autoreleasepool {
         EncoderScope scope;
         [scope.enc setComputePipelineState:state().pso_zero];
@@ -1566,7 +1598,16 @@ void fused_adamw_f32(const orvx_buffer_t& param, const orvx_buffer_t& grad,
                      const orvx_buffer_t& m, const orvx_buffer_t& v,
                      size_t n, float lr, float beta1, float beta2,
                      float eps, float weight_decay, int step) {
-    if (!is_available() || (n & 3) != 0) return;
+    if (!is_available() || (n & 3) != 0) {
+        if (!state().graph_active) {
+            cpu::fused_adamw_f32(static_cast<float*>(param.host_ptr),
+                                 static_cast<const float*>(grad.host_ptr),
+                                 static_cast<float*>(m.host_ptr),
+                                 static_cast<float*>(v.host_ptr),
+                                 n, lr, beta1, beta2, eps, weight_decay, step);
+        }
+        return;
+    }
     float bc1 = 1.0f - std::pow(beta1, static_cast<float>(step));
     float bc2 = 1.0f - std::pow(beta2, static_cast<float>(step));
     struct {
