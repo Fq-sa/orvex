@@ -14,6 +14,9 @@ add_library(orvex_core STATIC
     src/backend_metal.mm
     src/backend_gpu_ext.cpp
     src/tensor.cpp
+    src/io.cpp
+    src/distributed.cpp
+    src/vision.cpp
 )
 
 target_include_directories(orvex_core PUBLIC include)
@@ -48,3 +51,7 @@ target_compile_options(orvex-speed PRIVATE -O3 -ffast-math -mcpu=native)
 add_executable(orvex-quality tests/quality_stress.cpp)
 target_link_libraries(orvex-quality PRIVATE orvex_core)
 target_compile_options(orvex-quality PRIVATE -O3 -ffast-math -mcpu=native)
+
+add_executable(orvex-ecosystem-audit tests/ecosystem_audit.cpp)
+target_link_libraries(orvex-ecosystem-audit PRIVATE orvex_core)
+target_compile_options(orvex-ecosystem-audit PRIVATE -O3 -ffast-math -mcpu=native)

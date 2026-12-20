@@ -28,6 +28,9 @@ Orvex is a zero-copy C++20/C11 tensor compiler, multi-backend GPU execution runt
 - **Orvex-SCNO Optimizer**: Spectral-Cautious Dual-EMA Newton-Schulz optimizer combining dual-timescale momentum, 5-step quintic Newton-Schulz orthogonalization on 2D matrices, cautious directional gating, and Cosine LR scheduling.
 - **Native Zero-Cast FP16 + Fused GateUp/Split-SwiGLU + GPU RoPE**: Eliminates per-matmul FP32/FP16 casts and mid-layer CPU round-trips, delivering **2,170 tok/s** (2.02x faster than PyTorch MPS) at **0.63 GB RAM**.
 - **SIMD-Cooperative INT4 Group-64 GEMM**: In-register dequantization (`4.25 bits/weight`) enabling 4B-parameter QLoRA and RL training in ~2.2 GB unified memory.
+- **Native Hugging Face Safetensors & GGUF I/O (`include/orvex/io.hpp`, `src/io.cpp`)**: Zero-copy `mmap` `.safetensors` reader (`F32`/`F16`/`BF16`) and writer plus `GGUF` v2/v3 inspector for direct ecosystem interoperability.
+- **Distributed TCP Ring-AllReduce (`include/orvex/distributed.hpp`, `src/distributed.cpp`)**: Bandwidth-optimal multi-process / multi-node gradient synchronization (`all_reduce_avg`, `broadcast`, `barrier`, `sync_gradients`) with zero external MPI/NCCL build dependencies.
+- **Multimodal Differentiable Operators (`include/orvex/vision.hpp`, `src/vision.cpp`)**: Full forward & backward autograd for `conv2d` (`im2col` + BLAS/AMX), `conv1d` (Audio/SSM), `layer_norm`, `group_norm` (Diffusion/UNet), `gelu`, `relu`, and `avg_pool2d`.
 
 ## Verified Benchmarks (Apple M4, 16 GB Unified Memory)
 
