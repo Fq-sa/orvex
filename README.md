@@ -14,7 +14,7 @@ tags:
   - llm-training
 ---
 
-# Orvex 1
+# Orvex v0.1.2
 
 Orvex is a zero-copy C++20/C11 tensor compiler, multi-backend GPU execution runtime, and causal Transformer training engine designed as a lightweight, vendor-agnostic alternative to PyTorch, Triton, and proprietary CUDA stacks.
 
@@ -47,9 +47,9 @@ Orvex is a zero-copy C++20/C11 tensor compiler, multi-backend GPU execution runt
 
 ## Technical Overview
 
-| 1. Architecture | 2. Benchmarks & RAM | 3. 1,000-Step Loss & 18/18 Audit |
-| :---: | :---: | :---: |
-| ![Orvex Architecture](assets/orvex_story_1.png) | ![Orvex Benchmarks](assets/orvex_story_2.png) | ![Orvex Loss & Verification](assets/orvex_story_3.png) |
+| 1. Architecture | 2. Benchmarks & RAM | 3. 1,000-Step Loss & Audit | 4. v0.1.2 Multimodal & Distributed |
+| :---: | :---: | :---: | :---: |
+| ![Orvex Architecture](assets/orvex_story_1.png) | ![Orvex Benchmarks](assets/orvex_story_2.png) | ![Orvex Loss & Verification](assets/orvex_story_3.png) | ![Orvex v0.1.2 Release](assets/orvex_story_4.png) |
 
 ## Build & Usage
 
