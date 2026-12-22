@@ -20,7 +20,15 @@ namespace cpu {
 orvx_device_info_t device_info() {
     orvx_device_info_t info{};
     info.backend = ORVX_BACKEND_CPU;
-    std::snprintf(info.name, sizeof(info.name), "ARM64 NEON + AMX");
+#if defined(__APPLE__) && defined(__aarch64__)
+    std::snprintf(info.name, sizeof(info.name), "Apple Silicon NEON + AMX");
+#elif defined(__aarch64__)
+    std::snprintf(info.name, sizeof(info.name), "ARM64 NEON CPU");
+#elif defined(__x86_64__) || defined(_M_X64)
+    std::snprintf(info.name, sizeof(info.name), "x86_64 SIMD CPU");
+#else
+    std::snprintf(info.name, sizeof(info.name), "Orvex Portable CPU");
+#endif
     info.memory_bytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
     info.compute_units = 10;
     info.peak_fp32_gflops = 1850.0;

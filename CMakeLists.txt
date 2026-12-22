@@ -32,6 +32,7 @@ add_library(orvex_core STATIC
 
 target_include_directories(orvex_core PUBLIC include)
 target_compile_options(orvex_core PRIVATE ${ORVEX_ARCH_FLAGS} -Wall -Wextra)
+set_target_properties(orvex_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 if(APPLE)
     set_source_files_properties(src/backend_metal.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")

@@ -383,4 +383,4 @@ def update_orvex():
         subprocess.run([str(repo_root / "build" / "orvex-audit")], check=True)
     else:
         subprocess.run([sys.executable, "-m", "pip", "install", "--upgrade", "orvex-ai"], check=True)
-    return True
+    return 0
