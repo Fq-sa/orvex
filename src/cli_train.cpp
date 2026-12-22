@@ -22,7 +22,11 @@ using Clock = std::chrono::high_resolution_clock;
 static double peak_rss_mb() {
     struct rusage ru{};
     getrusage(RUSAGE_SELF, &ru);
+#if defined(__APPLE__)
     return static_cast<double>(ru.ru_maxrss) / (1024.0 * 1024.0);
+#else
+    return static_cast<double>(ru.ru_maxrss) / 1024.0;
+#endif
 }
 
 static std::vector<float> gather_logprobs(const float* logits, const std::vector<int32_t>& actions, int rows, int vocab) {
@@ -316,13 +320,13 @@ int main(int argc, char** argv) {
 
     if (is_rl) {
         make_batch(0, X_train, tgt_train);
-        std::vector<float> ref_lp;
+        std::vector<float> frozen_ref_logits(static_cast<size_t>(cfg.seq_len) * cfg.vocab);
         {
             NoGradGuard ng;
             auto cp = scratch_arena().save();
             RooflineRouter::set_policy(ORVX_BACKEND_CPU);
             Tensor ref_logits = forward_logits(X_train, false);
-            ref_lp = gather_logprobs(ref_logits.data(), tgt_train, cfg.seq_len, cfg.vocab);
+            std::memcpy(frozen_ref_logits.data(), ref_logits.data(), frozen_ref_logits.size() * sizeof(float));
             RooflineRouter::set_policy(ORVX_BACKEND_METAL);
             scratch_arena().restore(cp);
         }
@@ -384,7 +388,7 @@ int main(int argc, char** argv) {
                 std::vector<float> adv(cfg.seq_len, adv_val);
                 Tensor pol_logits = forward_logits(X_train, true);
                 auto old_lp = gather_logprobs(pol_logits.data(), group_actions[g], cfg.seq_len, cfg.vocab);
-                auto r_lp = ref_lp;
+                auto r_lp = gather_logprobs(frozen_ref_logits.data(), group_actions[g], cfg.seq_len, cfg.vocab);
                 float gl = 0.0f, gkl = 0.0f;
                 Tensor loss = grpo_loss(pol_logits, old_lp, r_lp, group_actions[g], adv,
                                         cfg.clip_eps, cfg.kl_coef, &gl, &gkl);

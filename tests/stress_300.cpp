@@ -242,6 +242,16 @@ int main() {
                    std::isfinite(lv) && std::isfinite(klv) && klv >= -1e-5f && all_finite(L.grad(), 96));
             scratch_arena().restore(cp);
         }
+        {
+            auto cp = scratch_arena().save();
+            Tensor L = Tensor::empty({1, 3}, true);
+            L.data()[0] = -30.0f; L.data()[1] = 0.0f; L.data()[2] = 0.0f;
+            float lv = 0.0f, klv = 0.0f;
+            grpo_loss(L, {-1.0f}, {-1.0f}, {0}, {0.0f}, 0.2f, 0.04f, &lv, &klv).backward();
+            double mg = std::max({std::fabs(L.grad()[0]), std::fabs(L.grad()[1]), std::fabs(L.grad()[2])});
+            expect("GRPO saturated KL zero grad", std::isfinite(lv) && mg < 1e-6);
+            scratch_arena().restore(cp);
+        }
     }
 
     {

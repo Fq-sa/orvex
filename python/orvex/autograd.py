@@ -261,6 +261,9 @@ class Tensor:
                     build(child)
                 topo.append(v)
         build(self)
+        for node in topo:
+            if node is not self and node._prev and node.grad is not None:
+                node.grad.fill(0.0)
         if self.grad is None:
             self.grad = np.ones_like(self.data)
         else:

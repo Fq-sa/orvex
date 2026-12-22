@@ -8,6 +8,8 @@
 #if defined(__APPLE__)
 #include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
+#else
+#include <dlfcn.h>
 #endif
 
 #if defined(__aarch64__)
@@ -72,15 +74,62 @@ void matmul_f32(const float* A, const float* B, float* C,
         beta, C, N
     );
 #else
-    for (int i = 0; i < M; ++i) {
-        for (int j = 0; j < N; ++j) {
-            float acc = beta != 0.0f ? beta * C[i * N + j] : 0.0f;
-            for (int k = 0; k < K; ++k) {
-                float a = transA ? A[k * M + i] : A[i * K + k];
-                float b = transB ? B[j * K + k] : B[k * N + j];
-                acc += alpha * a * b;
+    using SgemmFn = void (*)(int, int, int, int, int, int, float,
+                             const float*, int, const float*, int, float, float*, int);
+    static SgemmFn dyn_sgemm = []() -> SgemmFn {
+        const char* libs[] = {"libopenblas.so.0", "libopenblas.so", "libblas.so.3", "libblas.so", nullptr};
+        for (int i = 0; libs[i]; ++i) {
+            void* h = dlopen(libs[i], RTLD_NOW | RTLD_LOCAL);
+            if (h) {
+                void* sym = dlsym(h, "cblas_sgemm");
+                if (sym) return reinterpret_cast<SgemmFn>(sym);
             }
-            C[i * N + j] = acc;
+        }
+        return nullptr;
+    }();
+    if (dyn_sgemm) {
+        dyn_sgemm(101, transA ? 112 : 111, transB ? 112 : 111,
+                  M, N, K, alpha,
+                  A, transA ? M : K,
+                  B, transB ? K : N,
+                  beta, C, N);
+        return;
+    }
+    if (beta == 0.0f) {
+        std::memset(C, 0, static_cast<size_t>(M) * N * sizeof(float));
+    } else if (beta != 1.0f) {
+        for (size_t idx = 0; idx < static_cast<size_t>(M) * N; ++idx) C[idx] *= beta;
+    }
+    if (!transA && !transB) {
+        constexpr int BS = 64;
+        for (int ii = 0; ii < M; ii += BS) {
+            int imax = std::min(ii + BS, M);
+            for (int kk = 0; kk < K; kk += BS) {
+                int kmax = std::min(kk + BS, K);
+                for (int jj = 0; jj < N; jj += BS) {
+                    int jmax = std::min(jj + BS, N);
+                    for (int i = ii; i < imax; ++i) {
+                        float* ci = C + static_cast<size_t>(i) * N;
+                        for (int k = kk; k < kmax; ++k) {
+                            float aik = alpha * A[static_cast<size_t>(i) * K + k];
+                            const float* bk = B + static_cast<size_t>(k) * N;
+                            for (int j = jj; j < jmax; ++j) ci[j] += aik * bk[j];
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for (int i = 0; i < M; ++i) {
+            for (int j = 0; j < N; ++j) {
+                float acc = 0.0f;
+                for (int k = 0; k < K; ++k) {
+                    float a = transA ? A[static_cast<size_t>(k) * M + i] : A[static_cast<size_t>(i) * K + k];
+                    float b = transB ? B[static_cast<size_t>(j) * K + k] : B[static_cast<size_t>(k) * N + j];
+                    acc += a * b;
+                }
+                C[static_cast<size_t>(i) * N + j] += alpha * acc;
+            }
         }
     }
 #endif
@@ -382,14 +431,18 @@ void grpo_loss_f32(const float* policy_logits, const float* old_logprobs,
         double ref_lp = static_cast<double>(ref_logprobs[r]);
         double adv = static_cast<double>(advantages[r]);
 
-        double ratio = std::exp(std::clamp(logp - old_lp, -10.0, 10.0));
+        double raw_ratio_exp = logp - old_lp;
+        bool ratio_clamped = (raw_ratio_exp < -10.0 || raw_ratio_exp > 10.0);
+        double ratio = std::exp(std::clamp(raw_ratio_exp, -10.0, 10.0));
         double clipped = std::clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps);
         double surr1 = ratio * adv;
         double surr2 = clipped * adv;
         bool use_unclipped = (surr1 <= surr2);
         double pg_loss = -(use_unclipped ? surr1 : surr2);
 
-        double delta_ref = std::clamp(ref_lp - logp, -10.0, 10.0);
+        double raw_delta_ref = ref_lp - logp;
+        bool kl_clamped = (raw_delta_ref < -10.0 || raw_delta_ref > 10.0);
+        double delta_ref = std::clamp(raw_delta_ref, -10.0, 10.0);
         double exp_delta = std::exp(delta_ref);
         double kl = exp_delta - delta_ref - 1.0;
 
@@ -398,10 +451,12 @@ void grpo_loss_f32(const float* policy_logits, const float* old_logprobs,
 
         if (dlogits) {
             double d_loss_d_logp = 0.0;
-            if (use_unclipped) {
+            if (use_unclipped && !ratio_clamped) {
                 d_loss_d_logp += -ratio * adv;
             }
-            d_loss_d_logp += kl_coef * (1.0 - exp_delta);
+            if (!kl_clamped) {
+                d_loss_d_logp += kl_coef * (1.0 - exp_delta);
+            }
             double coeff = d_loss_d_logp * inv_rows;
             double inv_sum = 1.0 / sum_exp;
             float* drow = dlogits + static_cast<size_t>(r) * vocab_size;

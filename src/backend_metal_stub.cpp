@@ -6,6 +6,8 @@ namespace metal {
 
 bool initialize() { return false; }
 bool is_available() { return false; }
+void* wrap_zero_copy_buffer(void*, size_t) { return nullptr; }
+void release_metal_buffer(void*) {}
 orvx_device_info_t device_info() {
     orvx_device_info_t info{};
     info.backend = ORVX_BACKEND_METAL;
