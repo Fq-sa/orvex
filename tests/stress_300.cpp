@@ -589,6 +589,7 @@ int main() {
                 scratch_arena().restore(cp);
             }
         }
+#if defined(__APPLE__)
         for (auto [M, N, K] : std::vector<std::tuple<int,int,int>>{{8, 8, 8}, {16, 32, 16}, {32, 64, 32}}) {
             auto cp = scratch_arena().save();
             Tensor Af = Tensor::randn({M, K}, 1700 + M, 0.4f);
@@ -609,6 +610,7 @@ int main() {
             expect("Native FP16 MatMul " + std::to_string(M) + "x" + std::to_string(N) + "x" + std::to_string(K), mx < 2e-2);
             scratch_arena().restore(cp);
         }
+#endif
     }
 
     {

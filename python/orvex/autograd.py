@@ -1,4 +1,5 @@
 import subprocess
+import sys
 from pathlib import Path
 import numpy as np
 
@@ -375,8 +376,11 @@ class LoRALinear:
 
 def update_orvex():
     repo_root = Path(__file__).resolve().parent.parent.parent
-    subprocess.run(["git", "-C", str(repo_root), "pull", "--ff-only", "origin", "main"], check=True)
-    subprocess.run(["cmake", "-S", str(repo_root), "-B", str(repo_root / "build"), "-DCMAKE_BUILD_TYPE=Release"], check=True)
-    subprocess.run(["cmake", "--build", str(repo_root / "build"), "-j"], check=True)
-    subprocess.run([str(repo_root / "build" / "orvex-audit")], check=True)
+    if (repo_root / ".git").exists() and (repo_root / "CMakeLists.txt").exists():
+        subprocess.run(["git", "-C", str(repo_root), "pull", "--ff-only", "origin", "main"], check=True)
+        subprocess.run(["cmake", "-S", str(repo_root), "-B", str(repo_root / "build"), "-DCMAKE_BUILD_TYPE=Release"], check=True)
+        subprocess.run(["cmake", "--build", str(repo_root / "build"), "-j"], check=True)
+        subprocess.run([str(repo_root / "build" / "orvex-audit")], check=True)
+    else:
+        subprocess.run([sys.executable, "-m", "pip", "install", "--upgrade", "orvex-ai"], check=True)
     return True

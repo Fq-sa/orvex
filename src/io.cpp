@@ -20,11 +20,6 @@ static float bf16_to_f32(uint16_t b) {
 }
 
 static float f16_to_f32(uint16_t h) {
-#if defined(__aarch64__) || defined(__FLT16_MANT_DIG__)
-    __fp16 v;
-    std::memcpy(&v, &h, 2);
-    return static_cast<float>(v);
-#else
     uint32_t sign = (h & 0x8000u) << 16;
     uint32_t exp = (h & 0x7C00u) >> 10;
     uint32_t mant = h & 0x03FFu;
@@ -44,7 +39,6 @@ static float f16_to_f32(uint16_t h) {
     float out = 0.0f;
     std::memcpy(&out, &bits, 4);
     return out;
-#endif
 }
 
 static void skip_ws(const std::string& s, size_t& i) {
