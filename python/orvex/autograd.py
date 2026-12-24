@@ -1,7 +1,20 @@
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 import numpy as np
+
+_GRAD_ENABLED = True
+
+@contextmanager
+def no_grad():
+    global _GRAD_ENABLED
+    prev = _GRAD_ENABLED
+    _GRAD_ENABLED = False
+    try:
+        yield
+    finally:
+        _GRAD_ENABLED = prev
 
 def _unbroadcast(grad, shape):
     while grad.ndim > len(shape):
@@ -14,8 +27,8 @@ def _unbroadcast(grad, shape):
 class Tensor:
     def __init__(self, data, requires_grad=False, _children=(), _op=""):
         self.data = np.ascontiguousarray(data, dtype=np.float32)
-        self.requires_grad = requires_grad
-        self.grad = np.zeros_like(self.data) if requires_grad else None
+        self.requires_grad = bool(requires_grad and _GRAD_ENABLED) if _children else bool(requires_grad)
+        self.grad = np.zeros_like(self.data) if self.requires_grad else None
         self._backward = lambda: None
         self._prev = set(_children)
         self._op = _op
@@ -28,9 +41,18 @@ class Tensor:
         if self.grad is not None:
             self.grad.fill(0.0)
 
+    def __neg__(self):
+        out = Tensor(-self.data, self.requires_grad and _GRAD_ENABLED, (self,), "neg")
+        def _bwd():
+            if self.requires_grad:
+                self.grad -= out.grad
+        out._backward = _bwd
+        return out
+
     def __add__(self, other):
         other = other if isinstance(other, Tensor) else Tensor(np.broadcast_to(other, self.shape))
-        out = Tensor(self.data + other.data, self.requires_grad or other.requires_grad, (self, other), "add")
+        req = _GRAD_ENABLED and (self.requires_grad or other.requires_grad)
+        out = Tensor(self.data + other.data, req, (self, other), "add")
         def _bwd():
             if self.requires_grad:
                 self.grad += _unbroadcast(out.grad, self.shape)
@@ -39,9 +61,22 @@ class Tensor:
         out._backward = _bwd
         return out
 
+    def __sub__(self, other):
+        other = other if isinstance(other, Tensor) else Tensor(np.broadcast_to(other, self.shape))
+        req = _GRAD_ENABLED and (self.requires_grad or other.requires_grad)
+        out = Tensor(self.data - other.data, req, (self, other), "sub")
+        def _bwd():
+            if self.requires_grad:
+                self.grad += _unbroadcast(out.grad, self.shape)
+            if other.requires_grad:
+                other.grad -= _unbroadcast(out.grad, other.shape)
+        out._backward = _bwd
+        return out
+
     def __mul__(self, other):
         other = other if isinstance(other, Tensor) else Tensor(np.broadcast_to(other, self.shape))
-        out = Tensor(self.data * other.data, self.requires_grad or other.requires_grad, (self, other), "mul")
+        req = _GRAD_ENABLED and (self.requires_grad or other.requires_grad)
+        out = Tensor(self.data * other.data, req, (self, other), "mul")
         def _bwd():
             if self.requires_grad:
                 self.grad += _unbroadcast(other.data * out.grad, self.shape)
@@ -50,8 +85,43 @@ class Tensor:
         out._backward = _bwd
         return out
 
+    def __truediv__(self, other):
+        other = other if isinstance(other, Tensor) else Tensor(np.broadcast_to(other, self.shape))
+        req = _GRAD_ENABLED and (self.requires_grad or other.requires_grad)
+        out = Tensor(self.data / other.data, req, (self, other), "div")
+        def _bwd():
+            if self.requires_grad:
+                self.grad += _unbroadcast(out.grad / other.data, self.shape)
+            if other.requires_grad:
+                other.grad += _unbroadcast(-out.grad * self.data / (other.data * other.data), other.shape)
+        out._backward = _bwd
+        return out
+
+    def reshape(self, *shape):
+        if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
+            shape = tuple(shape[0])
+        out = Tensor(self.data.reshape(shape), _GRAD_ENABLED and self.requires_grad, (self,), "reshape")
+        def _bwd():
+            if self.requires_grad:
+                self.grad += out.grad.reshape(self.shape)
+        out._backward = _bwd
+        return out
+
+    def transpose(self, *axes):
+        ax = axes if axes else None
+        out = Tensor(np.ascontiguousarray(self.data.transpose(ax)), _GRAD_ENABLED and self.requires_grad, (self,), "transpose")
+        def _bwd():
+            if self.requires_grad:
+                if ax is None:
+                    self.grad += out.grad.T
+                else:
+                    inv = np.argsort(ax)
+                    self.grad += out.grad.transpose(tuple(inv))
+        out._backward = _bwd
+        return out
+
     def sum(self):
-        out = Tensor(np.array([np.sum(self.data)], dtype=np.float32), self.requires_grad, (self,), "sum")
+        out = Tensor(np.array([np.sum(self.data)], dtype=np.float32), _GRAD_ENABLED and self.requires_grad, (self,), "sum")
         def _bwd():
             if self.requires_grad:
                 self.grad += np.full_like(self.data, float(out.grad.flat[0]))
@@ -59,7 +129,7 @@ class Tensor:
         return out
 
     def relu(self):
-        out = Tensor(np.maximum(self.data, 0.0), self.requires_grad, (self,), "relu")
+        out = Tensor(np.maximum(self.data, 0.0), _GRAD_ENABLED and self.requires_grad, (self,), "relu")
         def _bwd():
             if self.requires_grad:
                 self.grad += out.grad * (self.data > 0.0).astype(np.float32)
@@ -68,7 +138,7 @@ class Tensor:
 
     def silu(self):
         sig = 1.0 / (1.0 + np.exp(-np.clip(self.data, -60.0, 60.0)))
-        out = Tensor(self.data * sig, self.requires_grad, (self,), "silu")
+        out = Tensor(self.data * sig, _GRAD_ENABLED and self.requires_grad, (self,), "silu")
         def _bwd():
             if self.requires_grad:
                 dsilu = sig * (1.0 + self.data * (1.0 - sig))
@@ -77,50 +147,35 @@ class Tensor:
         return out
 
     def gelu(self):
-        from . import gelu as c_gelu
+        from . import gelu as c_gelu, gelu_backward as c_gelu_bwd
         res = c_gelu(self.data)
-        out = Tensor(res, self.requires_grad, (self,), "gelu")
+        out = Tensor(res, _GRAD_ENABLED and self.requires_grad, (self,), "gelu")
         def _bwd():
             if self.requires_grad:
-                x = self.data
-                k = 0.7978845608028654
-                inner = k * (x + 0.044715 * x * x * x)
-                th = np.tanh(inner)
-                sech2 = 1.0 - th * th
-                dgelu = 0.5 * (1.0 + th) + 0.5 * x * sech2 * k * (1.0 + 3.0 * 0.044715 * x * x)
-                self.grad += out.grad * dgelu
+                self.grad += c_gelu_bwd(self.data, out.grad)
         out._backward = _bwd
         return out
 
     def layer_norm(self, gamma, beta, eps=1e-5):
-        from . import layer_norm as c_ln
+        from . import layer_norm as c_ln, layer_norm_backward as c_ln_bwd
         res = c_ln(self.data, gamma.data, beta.data, eps)
-        out = Tensor(res, self.requires_grad or gamma.requires_grad or beta.requires_grad, (self, gamma, beta), "layer_norm")
+        req = _GRAD_ENABLED and (self.requires_grad or gamma.requires_grad or beta.requires_grad)
+        out = Tensor(res, req, (self, gamma, beta), "layer_norm")
         def _bwd():
-            x = self.data
-            g = gamma.data
-            dy = out.grad
-            mean = np.mean(x, axis=-1, keepdims=True)
-            var = np.mean((x - mean) ** 2, axis=-1, keepdims=True)
-            inv_std = 1.0 / np.sqrt(var + eps)
-            xhat = (x - mean) * inv_std
-            axes = tuple(range(x.ndim - 1))
-            if gamma.requires_grad:
-                gamma.grad += np.sum(dy * xhat, axis=axes)
-            if beta.requires_grad:
-                beta.grad += np.sum(dy, axis=axes)
+            dx, dg, db = c_ln_bwd(self.data, gamma.data, out.grad, eps)
             if self.requires_grad:
-                dyg = dy * g
-                m1 = np.mean(dyg, axis=-1, keepdims=True)
-                m2 = np.mean(dyg * xhat, axis=-1, keepdims=True)
-                self.grad += inv_std * (dyg - m1 - xhat * m2)
+                self.grad += dx
+            if gamma.requires_grad:
+                gamma.grad += dg
+            if beta.requires_grad:
+                beta.grad += db
         out._backward = _bwd
         return out
 
     def rope(self, num_heads, theta=10000.0):
         from . import apply_rope as c_rope, apply_rope_backward as c_rope_bwd
         res = c_rope(self.data, num_heads, theta)
-        out = Tensor(res, self.requires_grad, (self,), "rope")
+        out = Tensor(res, _GRAD_ENABLED and self.requires_grad, (self,), "rope")
         def _bwd():
             if self.requires_grad:
                 self.grad += c_rope_bwd(out.grad, num_heads, theta)
@@ -130,7 +185,7 @@ class Tensor:
     def causal_attention(self, k, v, num_heads):
         from . import causal_attention as c_attn, causal_attention_backward as c_attn_bwd
         res = c_attn(self.data, k.data, v.data, num_heads)
-        req = self.requires_grad or k.requires_grad or v.requires_grad
+        req = _GRAD_ENABLED and (self.requires_grad or k.requires_grad or v.requires_grad)
         out = Tensor(res, req, (self, k, v), "causal_attn")
         def _bwd():
             dq, dk, dv = c_attn_bwd(self.data, k.data, v.data, out.grad, num_heads)
@@ -144,55 +199,27 @@ class Tensor:
         return out
 
     def conv2d(self, weight, bias=None, stride=1, padding=0):
-        from . import conv2d as c_conv2d
+        from . import conv2d as c_conv2d, conv2d_backward as c_conv2d_bwd
         res = c_conv2d(self.data, weight.data, bias.data if bias is not None else None, stride, padding)
         children = (self, weight, bias) if bias is not None else (self, weight)
-        req = self.requires_grad or weight.requires_grad or (bias is not None and bias.requires_grad)
+        req = _GRAD_ENABLED and (self.requires_grad or weight.requires_grad or (bias is not None and bias.requires_grad))
         out = Tensor(res, req, children, "conv2d")
         def _bwd():
-            x = self.data
-            w = weight.data
-            dy = out.grad
-            N, C_in, H, W = x.shape
-            C_out, _, KH, KW = w.shape
-            _, _, OH, OW = dy.shape
-            if bias is not None and bias.requires_grad:
-                bias.grad += np.sum(dy, axis=(0, 2, 3))
-            if weight.requires_grad:
-                dw = np.zeros_like(w)
-                for kh in range(KH):
-                    for kw in range(KW):
-                        for oh in range(OH):
-                            ih = oh * stride - padding + kh
-                            if ih < 0 or ih >= H:
-                                continue
-                            for ow in range(OW):
-                                iw = ow * stride - padding + kw
-                                if iw < 0 or iw >= W:
-                                    continue
-                                dw[:, :, kh, kw] += np.einsum("nc,ni->ci", dy[:, :, oh, ow], x[:, :, ih, iw])
-                weight.grad += dw
+            dx, dw, db = c_conv2d_bwd(self.data, weight.data, out.grad, bias is not None, stride, padding)
             if self.requires_grad:
-                dx = np.zeros_like(x)
-                for kh in range(KH):
-                    for kw in range(KW):
-                        for oh in range(OH):
-                            ih = oh * stride - padding + kh
-                            if ih < 0 or ih >= H:
-                                continue
-                            for ow in range(OW):
-                                iw = ow * stride - padding + kw
-                                if iw < 0 or iw >= W:
-                                    continue
-                                dx[:, :, ih, iw] += np.einsum("nc,ci->ni", dy[:, :, oh, ow], w[:, :, kh, kw])
                 self.grad += dx
+            if weight.requires_grad:
+                weight.grad += dw
+            if bias is not None and bias.requires_grad and db is not None:
+                bias.grad += db
         out._backward = _bwd
         return out
 
     def __matmul__(self, other):
         from . import matmul as c_matmul
         res = c_matmul(self.data, other.data)
-        out = Tensor(res, self.requires_grad or other.requires_grad, (self, other), "matmul")
+        req = _GRAD_ENABLED and (self.requires_grad or other.requires_grad)
+        out = Tensor(res, req, (self, other), "matmul")
         def _bwd():
             if self.requires_grad:
                 self.grad += c_matmul(out.grad, other.data.T)
@@ -202,52 +229,51 @@ class Tensor:
         return out
 
     def swiglu(self, up):
-        from . import fused_swiglu as c_swiglu
+        from . import fused_swiglu as c_swiglu, fused_swiglu_backward as c_swiglu_bwd
         res = c_swiglu(self.data, up.data)
-        out = Tensor(res, self.requires_grad or up.requires_grad, (self, up), "swiglu")
+        req = _GRAD_ENABLED and (self.requires_grad or up.requires_grad)
+        out = Tensor(res, req, (self, up), "swiglu")
         def _bwd():
-            g = self.data
-            sig = 1.0 / (1.0 + np.exp(-np.clip(g, -60.0, 60.0)))
-            silu = g * sig
-            dsilu = sig * (1.0 + g * (1.0 - sig))
+            dg, du = c_swiglu_bwd(self.data, up.data, out.grad)
             if self.requires_grad:
-                self.grad += out.grad * up.data * dsilu
+                self.grad += dg
             if up.requires_grad:
-                up.grad += out.grad * silu
+                up.grad += du
         out._backward = _bwd
         return out
 
     def rms_norm(self, weight, eps=1e-6):
-        from . import rms_norm as c_rms
+        from . import rms_norm as c_rms, rms_norm_backward as c_rms_bwd
         res = c_rms(self.data, weight.data, eps)
-        out = Tensor(res, self.requires_grad or weight.requires_grad, (self, weight), "rms_norm")
+        req = _GRAD_ENABLED and (self.requires_grad or weight.requires_grad)
+        out = Tensor(res, req, (self, weight), "rms_norm")
         def _bwd():
-            x = self.data
-            w = weight.data
-            dy = out.grad
-            inv_rms = 1.0 / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + eps)
-            if weight.requires_grad:
-                weight.grad += np.sum(dy * x * inv_rms, axis=0)
+            dx, dw = c_rms_bwd(self.data, weight.data, out.grad, eps)
             if self.requires_grad:
-                dot = np.mean(dy * w * x, axis=-1, keepdims=True)
-                self.grad += dy * w * inv_rms - x * dot * (inv_rms ** 3)
+                self.grad += dx
+            if weight.requires_grad:
+                weight.grad += dw
         out._backward = _bwd
         return out
 
     def cross_entropy(self, targets):
-        tgt = np.ascontiguousarray(targets, dtype=np.int32)
-        rows, vocab = self.data.shape
-        mx = np.max(self.data, axis=-1, keepdims=True)
-        ex = np.exp(self.data - mx)
-        sm = np.sum(ex, axis=-1, keepdims=True)
-        probs = ex / sm
-        loss_val = float(np.mean((mx[:, 0] + np.log(sm[:, 0])) - self.data[np.arange(rows), tgt]))
-        out = Tensor(np.array([loss_val], dtype=np.float32), self.requires_grad, (self,), "ce")
+        from . import cross_entropy_with_grad as c_ce_grad
+        loss_val, dlogits = c_ce_grad(self.data, targets)
+        out = Tensor(np.array([loss_val], dtype=np.float32), _GRAD_ENABLED and self.requires_grad, (self,), "ce")
         def _bwd():
             if self.requires_grad:
-                d = probs.copy()
-                d[np.arange(rows), tgt] -= 1.0
-                self.grad += d * (1.0 / rows) * float(out.grad[0])
+                self.grad += dlogits * float(out.grad.flat[0])
+        out._backward = _bwd
+        return out
+
+    def grpo_loss(self, old_logprobs, ref_logprobs, actions, advantages, clip_eps=0.2, kl_coef=0.04):
+        from . import grpo_loss as c_grpo
+        loss_val, kl_val, dlogits = c_grpo(self.data, old_logprobs, ref_logprobs, actions, advantages, clip_eps, kl_coef)
+        out = Tensor(np.array([loss_val], dtype=np.float32), _GRAD_ENABLED and self.requires_grad, (self,), "grpo")
+        out.kl = kl_val
+        def _bwd():
+            if self.requires_grad:
+                self.grad += dlogits * float(out.grad.flat[0])
         out._backward = _bwd
         return out
 
@@ -288,33 +314,29 @@ class AdamW:
             p.zero_grad()
 
     def step(self):
+        from . import fused_adamw_step as c_adamw
         self.t += 1
-        bc1 = 1.0 - self.beta1 ** self.t
-        bc2 = 1.0 - self.beta2 ** self.t
         for i, p in enumerate(self.params):
             if p.grad is None:
                 continue
-            g = p.grad
-            self.m[i] = self.beta1 * self.m[i] + (1.0 - self.beta1) * g
-            self.v[i] = self.beta2 * self.v[i] + (1.0 - self.beta2) * (g * g)
-            m_hat = self.m[i] / bc1
-            v_hat = self.v[i] / bc2
-            p.data *= (1.0 - self.lr * self.wd)
-            p.data -= self.lr * m_hat / (np.sqrt(v_hat) + self.eps)
+            p.data = np.ascontiguousarray(p.data, dtype=np.float32)
+            g = np.ascontiguousarray(p.grad, dtype=np.float32)
+            c_adamw(p.data, g, self.m[i], self.v[i], self.lr, self.beta1, self.beta2, self.eps, self.wd, self.t)
 
 def _newton_schulz_5(G, iters=5):
+    from . import matmul as c_matmul
     a, b, c = 3.4445, -4.7750, 2.0315
-    X = G.astype(np.float32)
+    X = np.ascontiguousarray(G, dtype=np.float32)
     trans = X.shape[0] > X.shape[1]
     if trans:
-        X = X.T
+        X = np.ascontiguousarray(X.T)
     X = X / (np.linalg.norm(X) + 1e-7)
     for _ in range(iters):
-        A = X @ X.T
-        B = b * A + c * (A @ A)
-        X = a * X + B @ X
+        A = c_matmul(X, X.T)
+        B = b * A + c * c_matmul(A, A)
+        X = a * X + c_matmul(B, X)
     if trans:
-        X = X.T
+        X = np.ascontiguousarray(X.T)
     aspect = np.sqrt(max(G.shape) / min(G.shape))
     return X * aspect
 

@@ -23,7 +23,23 @@ void matmul_f16_native(const orvx_buffer_t&, const orvx_buffer_t&, const orvx_bu
 void fused_split_swiglu_f16(const orvx_buffer_t&, const orvx_buffer_t&, int, int) {}
 void add_f16(const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, size_t) {}
 void gelu_f32(const orvx_buffer_t&, const orvx_buffer_t&, size_t) {}
+void gelu_backward_f32(const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, size_t) {}
+void relu_f32(const orvx_buffer_t&, const orvx_buffer_t&, size_t) {}
+void relu_backward_f32(const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, size_t) {}
+void scale_f32(const orvx_buffer_t&, const orvx_buffer_t&, float, size_t) {}
+void scale_add_inplace_f32(const orvx_buffer_t&, const orvx_buffer_t&, float, size_t) {}
+void sigmoid_mul_f32(const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, size_t) {}
+void sigmoid_mul_backward_f32(const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t*, const orvx_buffer_t*, size_t) {}
 void layer_norm_f32(const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, int, int, float) {}
+void layer_norm_backward_f32(const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t*, const orvx_buffer_t*, const orvx_buffer_t*, int, int, float) {}
+void grpo_loss_f32(const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t*, int, int, float, float) {}
+void q4_embed_lookup_f32(const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, int, int, int) {}
+void deltanet_conv1d_silu_f32(const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, int, int, int) {}
+void deltanet_conv1d_silu_backward_f32(const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, int, int, int) {}
+void head_rms_norm_partial_rope_f32(const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, int, int, int, int, float, float) {}
+void head_rms_norm_partial_rope_backward_f32(const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, int, int, int, int, float) {}
+void gated_deltanet_f32(const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, int, int, int, int, int, float) {}
+void gated_deltanet_backward_f32(const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t*, const orvx_buffer_t*, const orvx_buffer_t*, const orvx_buffer_t*, int, int, int, int, int, float) {}
 void conv2d_f32(const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t*, const orvx_buffer_t&, int, int, int, int, int, int, int, int, int) {}
 void conv2d_backward_f32(const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t&, const orvx_buffer_t*, const orvx_buffer_t*, const orvx_buffer_t*, int, int, int, int, int, int, int, int, int) {}
 void apply_rope_f32(const orvx_buffer_t&, int, int, int, float) {}

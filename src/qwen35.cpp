@@ -127,16 +127,26 @@ Tensor q4_linear(const Tensor& x, const Q4Weight& w, const hf::LoRAAdapter* lora
     Tensor delta = matmul(h, lora->B);
     Tensor scaled = Tensor::empty(delta.shape(), delta.requires_grad(), false);
     const float sc = lora->scale;
-    for (size_t i = 0; i < delta.numel(); ++i) scaled.data()[i] = delta.data()[i] * sc;
+    bool use_gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
+    if (use_gpu) {
+        metal::scale_f32(delta.buffer(), scaled.buffer(), sc, delta.numel());
+    } else {
+        for (size_t i = 0; i < delta.numel(); ++i) scaled.data()[i] = delta.data()[i] * sc;
+    }
     if (delta.requires_grad()) {
         auto d_impl = delta.impl();
         auto s_impl = scaled.impl();
         s_impl->parents = {d_impl};
         s_impl->backward_fn = [d_impl, s_impl, sc]() {
             d_impl->ensure_grad();
-            const float* g = s_impl->grad_ptr();
-            float* dg = d_impl->grad_ptr();
-            for (size_t i = 0; i < d_impl->numel; ++i) dg[i] += g[i] * sc;
+            bool gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
+            if (gpu) {
+                metal::scale_add_inplace_f32(s_impl->grad, d_impl->grad, sc, d_impl->numel);
+            } else {
+                const float* g = s_impl->grad_ptr();
+                float* dg = d_impl->grad_ptr();
+                for (size_t i = 0; i < d_impl->numel; ++i) dg[i] += g[i] * sc;
+            }
         };
     }
     return add(base, scaled);
@@ -145,8 +155,14 @@ Tensor q4_linear(const Tensor& x, const Q4Weight& w, const hf::LoRAAdapter* lora
 static Tensor q4_embed_lookup(const Q4Weight& emb, const std::vector<int32_t>& ids) {
     const int S = static_cast<int>(ids.size());
     const int D = emb.K;
-    const int G = D / 64;
     Tensor out = Tensor::empty({S, D}, false, false);
+    if (metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL)) {
+        auto ids_buf = scratch_arena().allocate(static_cast<size_t>(S) * sizeof(int32_t));
+        std::memcpy(ids_buf.host_ptr, ids.data(), static_cast<size_t>(S) * sizeof(int32_t));
+        metal::q4_embed_lookup_f32(emb.packed, emb.scales, ids_buf, out.buffer(), S, emb.N, D);
+        return out;
+    }
+    const int G = D / 64;
     const uint8_t* bp = static_cast<const uint8_t*>(emb.packed.host_ptr);
     const uint16_t* sp = static_cast<const uint16_t*>(emb.scales.host_ptr);
     for (int s = 0; s < S; ++s) {
@@ -173,24 +189,30 @@ static Tensor depthwise_causal_conv1d_silu(const Tensor& x, const Tensor& w, int
     const int C = static_cast<int>(x.shape()[1]);
     bool req = is_grad_enabled() && x.requires_grad();
     Tensor out = Tensor::empty({S, C}, req, false);
-    const float* xp = x.data();
-    const float* wp = w.data();
-    float* op = out.data();
-    std::vector<float> pre(static_cast<size_t>(S) * C, 0.0f);
+    orvx_buffer_t pre_buf = scratch_arena().allocate(static_cast<size_t>(S) * C * sizeof(float));
 
-    for (int t = 0; t < S; ++t) {
-        float* pr = pre.data() + static_cast<size_t>(t) * C;
-        float* orow = op + static_cast<size_t>(t) * C;
-        for (int c = 0; c < C; ++c) {
-            float acc = 0.0f;
-            const float* wc = wp + static_cast<size_t>(c) * K;
-            for (int k = 0; k < K; ++k) {
-                int src_t = t - (K - 1 - k);
-                if (src_t >= 0) acc += xp[static_cast<size_t>(src_t) * C + c] * wc[k];
+    bool use_gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
+    if (use_gpu) {
+        metal::deltanet_conv1d_silu_f32(x.buffer(), w.buffer(), pre_buf, out.buffer(), S, C, K);
+    } else {
+        const float* xp = x.data();
+        const float* wp = w.data();
+        float* op = out.data();
+        float* pre = static_cast<float*>(pre_buf.host_ptr);
+        for (int t = 0; t < S; ++t) {
+            float* pr = pre + static_cast<size_t>(t) * C;
+            float* orow = op + static_cast<size_t>(t) * C;
+            for (int c = 0; c < C; ++c) {
+                float acc = 0.0f;
+                const float* wc = wp + static_cast<size_t>(c) * K;
+                for (int k = 0; k < K; ++k) {
+                    int src_t = t - (K - 1 - k);
+                    if (src_t >= 0) acc += xp[static_cast<size_t>(src_t) * C + c] * wc[k];
+                }
+                pr[c] = acc;
+                float sig = 1.0f / (1.0f + std::exp(-std::clamp(acc, -40.0f, 40.0f)));
+                orow[c] = acc * sig;
             }
-            pr[c] = acc;
-            float sig = 1.0f / (1.0f + std::exp(-std::clamp(acc, -40.0f, 40.0f)));
-            orow[c] = acc * sig;
         }
     }
 
@@ -198,15 +220,20 @@ static Tensor depthwise_causal_conv1d_silu(const Tensor& x, const Tensor& w, int
         auto x_impl = x.impl();
         auto w_impl = w.impl();
         auto o_impl = out.impl();
-        auto pre_sp = std::make_shared<std::vector<float>>(std::move(pre));
         o_impl->parents = {x_impl};
-        o_impl->backward_fn = [x_impl, w_impl, o_impl, pre_sp, S, C, K]() {
+        o_impl->backward_fn = [x_impl, w_impl, o_impl, pre_buf, S, C, K]() {
             x_impl->ensure_grad();
+            bool gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
+            if (gpu) {
+                metal::deltanet_conv1d_silu_backward_f32(pre_buf, w_impl->data, o_impl->grad, x_impl->grad, S, C, K);
+                return;
+            }
             const float* wp_b = w_impl->ptr();
             const float* dy = o_impl->grad_ptr();
+            const float* pre = static_cast<const float*>(pre_buf.host_ptr);
             float* dx = x_impl->grad_ptr();
             for (int t = 0; t < S; ++t) {
-                const float* pr = pre_sp->data() + static_cast<size_t>(t) * C;
+                const float* pr = pre + static_cast<size_t>(t) * C;
                 const float* dyr = dy + static_cast<size_t>(t) * C;
                 for (int c = 0; c < C; ++c) {
                     float v = pr[c];
@@ -237,78 +264,84 @@ static Tensor gated_deltanet_op(const Tensor& qkv_act, const Tensor& z,
     const int ratio = n_vh / n_kh;
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(kd));
 
-    bool req = is_grad_enabled() && (qkv_act.requires_grad() || z.requires_grad());
+    bool req = is_grad_enabled() && (qkv_act.requires_grad() || z.requires_grad() || a.requires_grad() || b.requires_grad());
     Tensor out = Tensor::empty({S, v_dim}, req, false);
+    orvx_buffer_t raw_out_buf = scratch_arena().allocate(static_cast<size_t>(S) * v_dim * sizeof(float));
 
-    const float* qkvp = qkv_act.data();
-    const float* zp = z.data();
-    const float* ap = a.data();
-    const float* bp = b.data();
-    const float* alogp = A_log.data();
-    const float* dtbp = dt_bias.data();
-    const float* nwp = norm_w.data();
-    float* op = out.data();
+    bool use_gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
+    if (use_gpu && kd <= 256 && vd <= 256) {
+        orvx_buffer_t state_buf = scratch_arena().allocate(static_cast<size_t>(n_vh) * kd * vd * sizeof(float));
+        metal::gated_deltanet_f32(qkv_act.buffer(), z.buffer(), a.buffer(), b.buffer(),
+                                  A_log.buffer(), dt_bias.buffer(), norm_w.buffer(),
+                                  raw_out_buf, out.buffer(), state_buf,
+                                  S, n_kh, kd, n_vh, vd, eps);
+    } else {
+        const float* qkvp = qkv_act.data();
+        const float* zp = z.data();
+        const float* ap = a.data();
+        const float* bp = b.data();
+        const float* alogp = A_log.data();
+        const float* dtbp = dt_bias.data();
+        const float* nwp = norm_w.data();
+        float* op = out.data();
+        float* raw_out = static_cast<float*>(raw_out_buf.host_ptr);
+        std::memset(raw_out, 0, static_cast<size_t>(S) * v_dim * sizeof(float));
 
-    std::vector<float> raw_out(static_cast<size_t>(S) * v_dim, 0.0f);
-    std::vector<float> decays(static_cast<size_t>(S) * n_vh, 0.0f);
-    std::vector<float> betas(static_cast<size_t>(S) * n_vh, 0.0f);
+        for (int h = 0; h < n_vh; ++h) {
+            int kh = h / ratio;
+            float neg_A = -std::exp(alogp[h]);
+            float dtb = dtbp[h];
+            std::vector<float> state(static_cast<size_t>(kd) * vd, 0.0f);
+            std::vector<float> qn(kd), kn(kd), vpred(vd);
 
-    for (int h = 0; h < n_vh; ++h) {
-        int kh = h / ratio;
-        float neg_A = -std::exp(alogp[h]);
-        float dtb = dtbp[h];
-        std::vector<float> state(static_cast<size_t>(kd) * vd, 0.0f);
-        std::vector<float> qn(kd), kn(kd), vpred(vd);
+            for (int t = 0; t < S; ++t) {
+                const float* row = qkvp + static_cast<size_t>(t) * total_qkv;
+                const float* qt = row + kh * kd;
+                const float* kt = row + q_dim + kh * kd;
+                const float* vt = row + q_dim + k_dim + h * vd;
 
-        for (int t = 0; t < S; ++t) {
-            const float* row = qkvp + static_cast<size_t>(t) * total_qkv;
-            const float* qt = row + kh * kd;
-            const float* kt = row + q_dim + kh * kd;
-            const float* vt = row + q_dim + k_dim + h * vd;
+                float qsq = 1e-12f, ksq = 1e-12f;
+                for (int d = 0; d < kd; ++d) { qsq += qt[d] * qt[d]; ksq += kt[d] * kt[d]; }
+                float iq = q_scale / std::sqrt(qsq);
+                float ik = 1.0f / std::sqrt(ksq);
+                for (int d = 0; d < kd; ++d) { qn[d] = qt[d] * iq; kn[d] = kt[d] * ik; }
 
-            float qsq = 1e-12f, ksq = 1e-12f;
-            for (int d = 0; d < kd; ++d) { qsq += qt[d] * qt[d]; ksq += kt[d] * kt[d]; }
-            float iq = q_scale / std::sqrt(qsq);
-            float ik = 1.0f / std::sqrt(ksq);
-            for (int d = 0; d < kd; ++d) { qn[d] = qt[d] * iq; kn[d] = kt[d] * ik; }
+                float av = ap[static_cast<size_t>(t) * n_vh + h] + dtb;
+                float sp_a = (av > 20.0f) ? av : std::log1p(std::exp(std::max(av, -40.0f)));
+                float dec = std::exp(std::clamp(neg_A * sp_a, -30.0f, 0.0f));
+                float bv = bp[static_cast<size_t>(t) * n_vh + h];
+                float beta = 1.0f / (1.0f + std::exp(-std::clamp(bv, -40.0f, 40.0f)));
 
-            float av = ap[static_cast<size_t>(t) * n_vh + h] + dtb;
-            float sp_a = (av > 20.0f) ? av : std::log1p(std::exp(std::max(av, -40.0f)));
-            float dec = std::exp(std::clamp(neg_A * sp_a, -30.0f, 0.0f));
-            float bv = bp[static_cast<size_t>(t) * n_vh + h];
-            float beta = 1.0f / (1.0f + std::exp(-std::clamp(bv, -40.0f, 40.0f)));
-            decays[static_cast<size_t>(t) * n_vh + h] = dec;
-            betas[static_cast<size_t>(t) * n_vh + h] = beta;
+                for (size_t i = 0; i < state.size(); ++i) state[i] *= dec;
+                std::fill(vpred.begin(), vpred.end(), 0.0f);
+                for (int i = 0; i < kd; ++i) {
+                    float ki = kn[i];
+                    const float* si = state.data() + static_cast<size_t>(i) * vd;
+                    for (int j = 0; j < vd; ++j) vpred[j] += si[j] * ki;
+                }
+                for (int i = 0; i < kd; ++i) {
+                    float bk = beta * kn[i];
+                    float* si = state.data() + static_cast<size_t>(i) * vd;
+                    for (int j = 0; j < vd; ++j) si[j] += bk * (vt[j] - vpred[j]);
+                }
 
-            for (size_t i = 0; i < state.size(); ++i) state[i] *= dec;
-            std::fill(vpred.begin(), vpred.end(), 0.0f);
-            for (int i = 0; i < kd; ++i) {
-                float ki = kn[i];
-                const float* si = state.data() + static_cast<size_t>(i) * vd;
-                for (int j = 0; j < vd; ++j) vpred[j] += si[j] * ki;
-            }
-            for (int i = 0; i < kd; ++i) {
-                float bk = beta * kn[i];
-                float* si = state.data() + static_cast<size_t>(i) * vd;
-                for (int j = 0; j < vd; ++j) si[j] += bk * (vt[j] - vpred[j]);
-            }
+                float* ro = raw_out + static_cast<size_t>(t) * v_dim + h * vd;
+                for (int i = 0; i < kd; ++i) {
+                    float qi = qn[i];
+                    const float* si = state.data() + static_cast<size_t>(i) * vd;
+                    for (int j = 0; j < vd; ++j) ro[j] += si[j] * qi;
+                }
 
-            float* ro = raw_out.data() + static_cast<size_t>(t) * v_dim + h * vd;
-            for (int i = 0; i < kd; ++i) {
-                float qi = qn[i];
-                const float* si = state.data() + static_cast<size_t>(i) * vd;
-                for (int j = 0; j < vd; ++j) ro[j] += si[j] * qi;
-            }
-
-            float osq = 0.0f;
-            for (int j = 0; j < vd; ++j) osq += ro[j] * ro[j];
-            float inv_r = 1.0f / std::sqrt(osq / static_cast<float>(vd) + eps);
-            const float* zt = zp + static_cast<size_t>(t) * v_dim + h * vd;
-            float* ot = op + static_cast<size_t>(t) * v_dim + h * vd;
-            for (int j = 0; j < vd; ++j) {
-                float zv = zt[j];
-                float silu_z = zv / (1.0f + std::exp(-std::clamp(zv, -40.0f, 40.0f)));
-                ot[j] = ro[j] * inv_r * nwp[j] * silu_z;
+                float osq = 0.0f;
+                for (int j = 0; j < vd; ++j) osq += ro[j] * ro[j];
+                float inv_r = 1.0f / std::sqrt(osq / static_cast<float>(vd) + eps);
+                const float* zt = zp + static_cast<size_t>(t) * v_dim + h * vd;
+                float* ot = op + static_cast<size_t>(t) * v_dim + h * vd;
+                for (int j = 0; j < vd; ++j) {
+                    float zv = zt[j];
+                    float silu_z = zv / (1.0f + std::exp(-std::clamp(zv, -40.0f, 40.0f)));
+                    ot[j] = ro[j] * inv_r * nwp[j] * silu_z;
+                }
             }
         }
     }
@@ -316,25 +349,47 @@ static Tensor gated_deltanet_op(const Tensor& qkv_act, const Tensor& z,
     if (req) {
         auto qkv_impl = qkv_act.impl();
         auto z_impl = z.impl();
+        auto a_impl = a.impl();
+        auto b_impl = b.impl();
+        auto al_impl = A_log.impl();
+        auto dt_impl = dt_bias.impl();
         auto nw_impl = norm_w.impl();
         auto o_impl = out.impl();
-        auto ro_sp = std::make_shared<std::vector<float>>(std::move(raw_out));
-        auto dec_sp = std::make_shared<std::vector<float>>(std::move(decays));
-        auto bet_sp = std::make_shared<std::vector<float>>(std::move(betas));
-        o_impl->parents = {qkv_impl, z_impl};
-        o_impl->backward_fn = [qkv_impl, z_impl, nw_impl, o_impl, ro_sp, dec_sp, bet_sp,
-                               S, kd, n_vh, vd, q_dim, k_dim, v_dim, total_qkv, ratio, q_scale, eps]() {
+        o_impl->parents = {qkv_impl, z_impl, a_impl, b_impl};
+        o_impl->backward_fn = [qkv_impl, z_impl, a_impl, b_impl, al_impl, dt_impl, nw_impl, o_impl, raw_out_buf,
+                               S, n_kh, kd, n_vh, vd, q_dim, k_dim, v_dim, total_qkv, ratio, q_scale, eps]() {
             if (qkv_impl->requires_grad) qkv_impl->ensure_grad();
             if (z_impl->requires_grad) z_impl->ensure_grad();
+            if (a_impl->requires_grad) a_impl->ensure_grad();
+            if (b_impl->requires_grad) b_impl->ensure_grad();
+
+            bool gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
+            if (gpu && kd <= 256 && vd <= 256) {
+                metal::gated_deltanet_backward_f32(
+                    qkv_impl->data, z_impl->data, a_impl->data, b_impl->data,
+                    al_impl->data, dt_impl->data, nw_impl->data, raw_out_buf, o_impl->grad,
+                    qkv_impl->requires_grad ? &qkv_impl->grad : nullptr,
+                    z_impl->requires_grad ? &z_impl->grad : nullptr,
+                    a_impl->requires_grad ? &a_impl->grad : nullptr,
+                    b_impl->requires_grad ? &b_impl->grad : nullptr,
+                    S, n_kh, kd, n_vh, vd, eps);
+                return;
+            }
+
             const float* qkvp_b = qkv_impl->ptr();
             const float* zp_b = z_impl->ptr();
+            const float* ap_b = a_impl->ptr();
+            const float* bp_b = b_impl->ptr();
+            const float* alogp_b = al_impl->ptr();
+            const float* dtbp_b = dt_impl->ptr();
             const float* nwp_b = nw_impl->ptr();
+            const float* raw_out = static_cast<const float*>(raw_out_buf.host_ptr);
             const float* dy = o_impl->grad_ptr();
 
             std::vector<float> dro(static_cast<size_t>(S) * v_dim, 0.0f);
             for (int t = 0; t < S; ++t) {
                 for (int h = 0; h < n_vh; ++h) {
-                    const float* ro = ro_sp->data() + static_cast<size_t>(t) * v_dim + h * vd;
+                    const float* ro = raw_out + static_cast<size_t>(t) * v_dim + h * vd;
                     const float* zt = zp_b + static_cast<size_t>(t) * v_dim + h * vd;
                     const float* dyt = dy + static_cast<size_t>(t) * v_dim + h * vd;
                     float* drot = dro.data() + static_cast<size_t>(t) * v_dim + h * vd;
@@ -361,10 +416,15 @@ static Tensor gated_deltanet_op(const Tensor& qkv_act, const Tensor& z,
                 }
             }
 
-            if (!qkv_impl->requires_grad) return;
-            float* dqkv = qkv_impl->grad_ptr();
+            if (!qkv_impl->requires_grad && !a_impl->requires_grad && !b_impl->requires_grad) return;
+            float* dqkv = qkv_impl->requires_grad ? qkv_impl->grad_ptr() : nullptr;
+            float* da_p = a_impl->requires_grad ? a_impl->grad_ptr() : nullptr;
+            float* db_p = b_impl->requires_grad ? b_impl->grad_ptr() : nullptr;
+
             for (int h = 0; h < n_vh; ++h) {
                 int kh = h / ratio;
+                float neg_A = -std::exp(alogp_b[h]);
+                float dtb = dtbp_b[h];
                 std::vector<std::vector<float>> states(static_cast<size_t>(S), std::vector<float>(static_cast<size_t>(kd) * vd, 0.0f));
                 std::vector<float> cur(static_cast<size_t>(kd) * vd, 0.0f);
                 std::vector<std::vector<float>> qns(static_cast<size_t>(S), std::vector<float>(kd));
@@ -382,13 +442,15 @@ static Tensor gated_deltanet_op(const Tensor& qkv_act, const Tensor& z,
                     k_invs[t] = 1.0f / std::sqrt(ksq);
                     for (int d = 0; d < kd; ++d) { qns[t][d] = qt[d] * q_invs[t]; kns[t][d] = kt[d] * k_invs[t]; }
 
-                    float dec = (*dec_sp)[static_cast<size_t>(t) * n_vh + h];
-                    float beta = (*bet_sp)[static_cast<size_t>(t) * n_vh + h];
+                    float av = ap_b[static_cast<size_t>(t) * n_vh + h] + dtb;
+                    float sp_a = (av > 20.0f) ? av : std::log1p(std::exp(std::max(av, -40.0f)));
+                    float dec = std::exp(std::clamp(neg_A * sp_a, -30.0f, 0.0f));
+                    float bv = bp_b[static_cast<size_t>(t) * n_vh + h];
+                    float beta = 1.0f / (1.0f + std::exp(-std::clamp(bv, -40.0f, 40.0f)));
                     for (size_t i = 0; i < cur.size(); ++i) cur[i] *= dec;
                     std::vector<float> vp(vd, 0.0f);
-                    for (int i = 0; i < kd; ++i) {
+                    for (int i = 0; i < kd; ++i)
                         for (int j = 0; j < vd; ++j) vp[j] += cur[static_cast<size_t>(i) * vd + j] * kns[t][i];
-                    }
                     for (int i = 0; i < kd; ++i) {
                         float bk = beta * kns[t][i];
                         for (int j = 0; j < vd; ++j) cur[static_cast<size_t>(i) * vd + j] += bk * (vt[j] - vp[j]);
@@ -399,7 +461,8 @@ static Tensor gated_deltanet_op(const Tensor& qkv_act, const Tensor& z,
                 std::vector<float> dS(static_cast<size_t>(kd) * vd, 0.0f);
                 for (int t = S - 1; t >= 0; --t) {
                     const float* drot = dro.data() + static_cast<size_t>(t) * v_dim + h * vd;
-                    float* drow = dqkv + static_cast<size_t>(t) * total_qkv;
+                    const float* row = qkvp_b + static_cast<size_t>(t) * total_qkv;
+                    const float* vt = row + q_dim + k_dim + h * vd;
 
                     std::vector<float> dqn(kd, 0.0f);
                     for (int i = 0; i < kd; ++i) {
@@ -413,27 +476,75 @@ static Tensor gated_deltanet_op(const Tensor& qkv_act, const Tensor& z,
                         }
                         dqn[i] = acc;
                     }
-                    float dot_q = 0.0f;
-                    for (int d = 0; d < kd; ++d) dot_q += dqn[d] * qns[t][d];
-                    for (int d = 0; d < kd; ++d) {
-                        drow[kh * kd + d] += q_invs[t] * (dqn[d] - (dot_q / (q_scale * q_scale)) * qns[t][d]);
+                    if (dqkv) {
+                        float* drow = dqkv + static_cast<size_t>(t) * total_qkv;
+                        float dot_q = 0.0f;
+                        for (int d = 0; d < kd; ++d) dot_q += dqn[d] * qns[t][d];
+                        for (int d = 0; d < kd; ++d) {
+                            drow[kh * kd + d] += q_invs[t] * (dqn[d] - (dot_q / (q_scale * q_scale)) * qns[t][d]);
+                        }
                     }
 
-                    float dec = (*dec_sp)[static_cast<size_t>(t) * n_vh + h];
-                    float beta = (*bet_sp)[static_cast<size_t>(t) * n_vh + h];
-                    std::vector<float> dv(vd, 0.0f);
-                    for (int i = 0; i < kd; ++i) {
-                        float bk = beta * kns[t][i];
-                        const float* dsi = dS.data() + static_cast<size_t>(i) * vd;
-                        for (int j = 0; j < vd; ++j) dv[j] += bk * dsi[j];
-                    }
-                    float* dvt = drow + q_dim + k_dim + h * vd;
-                    for (int j = 0; j < vd; ++j) dvt[j] += dv[j];
+                    float av = ap_b[static_cast<size_t>(t) * n_vh + h] + dtb;
+                    float sp_a = (av > 20.0f) ? av : std::log1p(std::exp(std::max(av, -40.0f)));
+                    float dsp_da = (av > 20.0f) ? 1.0f : ((av < -40.0f) ? 0.0f : (1.0f / (1.0f + std::exp(-av))));
+                    float raw_g = neg_A * sp_a;
+                    bool g_clamped = (raw_g < -30.0f || raw_g > 0.0f);
+                    float dec = std::exp(std::clamp(raw_g, -30.0f, 0.0f));
+                    float bv = bp_b[static_cast<size_t>(t) * n_vh + h];
+                    bool b_clamped = (bv < -40.0f || bv > 40.0f);
+                    float beta = 1.0f / (1.0f + std::exp(-std::clamp(bv, -40.0f, 40.0f)));
 
+                    const float* S_prev = (t > 0) ? states[t - 1].data() : nullptr;
+                    std::vector<float> u(vd, 0.0f), dv(vd, 0.0f), err(vd, 0.0f);
+                    for (int j = 0; j < vd; ++j) {
+                        float uj = 0.0f, vpj = 0.0f;
+                        for (int i = 0; i < kd; ++i) {
+                            uj += kns[t][i] * dS[static_cast<size_t>(i) * vd + j];
+                            float sprev = (S_prev ? S_prev[static_cast<size_t>(i) * vd + j] : 0.0f) * dec;
+                            vpj += sprev * kns[t][i];
+                        }
+                        u[j] = uj;
+                        dv[j] = beta * uj;
+                        err[j] = vt[j] - vpj;
+                    }
+                    if (dqkv) {
+                        float* drow = dqkv + static_cast<size_t>(t) * total_qkv;
+                        float* dvt = drow + q_dim + k_dim + h * vd;
+                        for (int j = 0; j < vd; ++j) dvt[j] += dv[j];
+
+                        std::vector<float> dkn(kd, 0.0f);
+                        for (int i = 0; i < kd; ++i) {
+                            float acc = 0.0f;
+                            for (int j = 0; j < vd; ++j) {
+                                float sprev = (S_prev ? S_prev[static_cast<size_t>(i) * vd + j] : 0.0f) * dec;
+                                acc += beta * dS[static_cast<size_t>(i) * vd + j] * err[j] - sprev * dv[j];
+                            }
+                            dkn[i] = acc;
+                        }
+                        float dot_k = 0.0f;
+                        for (int d = 0; d < kd; ++d) dot_k += dkn[d] * kns[t][d];
+                        for (int d = 0; d < kd; ++d) {
+                            drow[q_dim + kh * kd + d] += k_invs[t] * (dkn[d] - dot_k * kns[t][d]);
+                        }
+                    }
+                    if (db_p && !b_clamped) {
+                        float dbeta = 0.0f;
+                        for (int j = 0; j < vd; ++j) dbeta += u[j] * err[j];
+                        db_p[static_cast<size_t>(t) * n_vh + h] += dbeta * beta * (1.0f - beta);
+                    }
+                    float ddec = 0.0f;
                     for (int i = 0; i < kd; ++i) {
                         float ki = kns[t][i];
                         float* dsi = dS.data() + static_cast<size_t>(i) * vd;
-                        for (int j = 0; j < vd; ++j) dsi[j] = (dsi[j] - ki * dv[j]) * dec;
+                        for (int j = 0; j < vd; ++j) {
+                            float ds_dec = dsi[j] - ki * dv[j];
+                            if (S_prev) ddec += ds_dec * S_prev[static_cast<size_t>(i) * vd + j];
+                            dsi[j] = ds_dec * dec;
+                        }
+                    }
+                    if (da_p && !g_clamped) {
+                        da_p[static_cast<size_t>(t) * n_vh + h] += ddec * dec * neg_A * dsp_da;
                     }
                 }
             }
@@ -449,29 +560,36 @@ static Tensor head_rms_norm_partial_rope(const Tensor& x, const Tensor& w,
     const int D = num_heads * head_dim;
     bool req = is_grad_enabled() && x.requires_grad();
     Tensor out = Tensor::empty({S, D}, req, false);
-    const float* xp = x.data();
-    const float* wp = w.data();
-    float* op = out.data();
-    std::vector<float> inv_rms_cache(static_cast<size_t>(S) * num_heads);
+    orvx_buffer_t inv_buf = scratch_arena().allocate(static_cast<size_t>(S) * num_heads * sizeof(float));
 
-    for (int t = 0; t < S; ++t) {
-        for (int h = 0; h < num_heads; ++h) {
-            const float* xh = xp + static_cast<size_t>(t) * D + h * head_dim;
-            float* oh = op + static_cast<size_t>(t) * D + h * head_dim;
-            float sq = 0.0f;
-            for (int d = 0; d < head_dim; ++d) sq += xh[d] * xh[d];
-            float inv = 1.0f / std::sqrt(sq / static_cast<float>(head_dim) + eps);
-            inv_rms_cache[static_cast<size_t>(t) * num_heads + h] = inv;
-            for (int d = 0; d < head_dim; ++d) oh[d] = xh[d] * inv * wp[d];
+    bool use_gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
+    if (use_gpu && head_dim <= 512) {
+        metal::head_rms_norm_partial_rope_f32(x.buffer(), w.buffer(), out.buffer(), inv_buf,
+                                              S, num_heads, head_dim, rotary_dim, theta, eps);
+    } else {
+        const float* xp = x.data();
+        const float* wp = w.data();
+        float* op = out.data();
+        float* inv_rms_cache = static_cast<float*>(inv_buf.host_ptr);
+        for (int t = 0; t < S; ++t) {
+            for (int h = 0; h < num_heads; ++h) {
+                const float* xh = xp + static_cast<size_t>(t) * D + h * head_dim;
+                float* oh = op + static_cast<size_t>(t) * D + h * head_dim;
+                float sq = 0.0f;
+                for (int d = 0; d < head_dim; ++d) sq += xh[d] * xh[d];
+                float inv = 1.0f / std::sqrt(sq / static_cast<float>(head_dim) + eps);
+                inv_rms_cache[static_cast<size_t>(t) * num_heads + h] = inv;
+                for (int d = 0; d < head_dim; ++d) oh[d] = xh[d] * inv * wp[d];
 
-            int half = rotary_dim / 2;
-            for (int j = 0; j < half; ++j) {
-                float freq = std::pow(theta, -2.0f * static_cast<float>(j) / static_cast<float>(rotary_dim));
-                float ang = static_cast<float>(t) * freq;
-                float c = std::cos(ang), s = std::sin(ang);
-                float x0 = oh[j], x1 = oh[j + half];
-                oh[j] = x0 * c - x1 * s;
-                oh[j + half] = x0 * s + x1 * c;
+                int half = rotary_dim / 2;
+                for (int j = 0; j < half; ++j) {
+                    float freq = std::pow(theta, -2.0f * static_cast<float>(j) / static_cast<float>(rotary_dim));
+                    float ang = static_cast<float>(t) * freq;
+                    float c = std::cos(ang), s = std::sin(ang);
+                    float x0 = oh[j], x1 = oh[j + half];
+                    oh[j] = x0 * c - x1 * s;
+                    oh[j + half] = x0 * s + x1 * c;
+                }
             }
         }
     }
@@ -480,13 +598,20 @@ static Tensor head_rms_norm_partial_rope(const Tensor& x, const Tensor& w,
         auto x_impl = x.impl();
         auto w_impl = w.impl();
         auto o_impl = out.impl();
-        auto inv_sp = std::make_shared<std::vector<float>>(std::move(inv_rms_cache));
         o_impl->parents = {x_impl};
-        o_impl->backward_fn = [x_impl, w_impl, o_impl, inv_sp, S, num_heads, head_dim, rotary_dim, theta, D]() {
+        o_impl->backward_fn = [x_impl, w_impl, o_impl, inv_buf, S, num_heads, head_dim, rotary_dim, theta, D]() {
             x_impl->ensure_grad();
+            bool gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
+            if (gpu && head_dim <= 512) {
+                metal::head_rms_norm_partial_rope_backward_f32(x_impl->data, w_impl->data, inv_buf,
+                                                               o_impl->grad, x_impl->grad,
+                                                               S, num_heads, head_dim, rotary_dim, theta);
+                return;
+            }
             const float* xp_b = x_impl->ptr();
             const float* wp_b = w_impl->ptr();
             const float* dy = o_impl->grad_ptr();
+            const float* inv_rms = static_cast<const float*>(inv_buf.host_ptr);
             float* dx = x_impl->grad_ptr();
             int half = rotary_dim / 2;
             std::vector<float> tmp(head_dim);
@@ -504,7 +629,7 @@ static Tensor head_rms_norm_partial_rope(const Tensor& x, const Tensor& w,
                     }
                     const float* xh = xp_b + static_cast<size_t>(t) * D + h * head_dim;
                     float* dxh = dx + static_cast<size_t>(t) * D + h * head_dim;
-                    float inv = (*inv_sp)[static_cast<size_t>(t) * num_heads + h];
+                    float inv = inv_rms[static_cast<size_t>(t) * num_heads + h];
                     float dot = 0.0f;
                     for (int d = 0; d < head_dim; ++d) dot += tmp[d] * wp_b[d] * xh[d];
                     float coeff = (dot * inv * inv * inv) / static_cast<float>(head_dim);
@@ -808,10 +933,15 @@ Tensor Qwen35LM::forward_logits(const std::vector<int32_t>& token_ids) {
             Tensor ao = causal_attention(q, k_exp, v_exp, H);
             bool req_g = ao.requires_grad() || gate.requires_grad();
             Tensor gated = Tensor::empty({S, QDM}, req_g, false);
-            for (size_t i = 0; i < ao.numel(); ++i) {
-                float gv = gate.data()[i];
-                float sig = 1.0f / (1.0f + std::exp(-std::clamp(gv, -40.0f, 40.0f)));
-                gated.data()[i] = ao.data()[i] * sig;
+            bool use_gpu_g = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
+            if (use_gpu_g) {
+                metal::sigmoid_mul_f32(ao.buffer(), gate.buffer(), gated.buffer(), ao.numel());
+            } else {
+                for (size_t i = 0; i < ao.numel(); ++i) {
+                    float gv = gate.data()[i];
+                    float sig = 1.0f / (1.0f + std::exp(-std::clamp(gv, -40.0f, 40.0f)));
+                    gated.data()[i] = ao.data()[i] * sig;
+                }
             }
             if (req_g) {
                 auto a_i = ao.impl(), g_i = gate.impl(), o_i = gated.impl();
@@ -819,6 +949,15 @@ Tensor Qwen35LM::forward_logits(const std::vector<int32_t>& token_ids) {
                 o_i->backward_fn = [a_i, g_i, o_i]() {
                     if (a_i->requires_grad) a_i->ensure_grad();
                     if (g_i->requires_grad) g_i->ensure_grad();
+                    bool gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
+                    if (gpu) {
+                        metal::sigmoid_mul_backward_f32(
+                            a_i->data, g_i->data, o_i->grad,
+                            a_i->requires_grad ? &a_i->grad : nullptr,
+                            g_i->requires_grad ? &g_i->grad : nullptr,
+                            o_i->numel);
+                        return;
+                    }
                     for (size_t i = 0; i < o_i->numel; ++i) {
                         float gv = g_i->ptr()[i];
                         float sig = 1.0f / (1.0f + std::exp(-std::clamp(gv, -40.0f, 40.0f)));

@@ -900,6 +900,858 @@ kernel void orvex_conv2d_bwd_db_f32(
     }
     db[co] += acc;
 }
+
+kernel void orvex_gelu_bwd_f32(
+    device const float* x [[buffer(0)]],
+    device const float* dy [[buffer(1)]],
+    device float* dx [[buffer(2)]],
+    constant uint& N [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= N) return;
+    float v = x[gid];
+    float inner = 0.7978845608f * (v + 0.044715f * v * v * v);
+    float t = tanh(inner);
+    float sech2 = 1.0f - t * t;
+    float d_inner = 0.7978845608f * (1.0f + 3.0f * 0.044715f * v * v);
+    float dg = 0.5f * (1.0f + t) + 0.5f * v * sech2 * d_inner;
+    dx[gid] += dy[gid] * dg;
+}
+
+kernel void orvex_relu_f32(
+    device const float* x [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant uint& N [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= N) return;
+    out[gid] = max(x[gid], 0.0f);
+}
+
+kernel void orvex_relu_bwd_f32(
+    device const float* x [[buffer(0)]],
+    device const float* dy [[buffer(1)]],
+    device float* dx [[buffer(2)]],
+    constant uint& N [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= N) return;
+    if (x[gid] > 0.0f) dx[gid] += dy[gid];
+}
+
+kernel void orvex_scale_f32(
+    device const float* x [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant float& sc [[buffer(2)]],
+    constant uint& N [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= N) return;
+    out[gid] = x[gid] * sc;
+}
+
+kernel void orvex_scale_add_inplace_f32(
+    device const float* dy [[buffer(0)]],
+    device float* dx [[buffer(1)]],
+    constant float& sc [[buffer(2)]],
+    constant uint& N [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= N) return;
+    dx[gid] += dy[gid] * sc;
+}
+
+kernel void orvex_sigmoid_mul_f32(
+    device const float* a [[buffer(0)]],
+    device const float* gate [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant uint& N [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= N) return;
+    float gv = clamp(gate[gid], -40.0f, 40.0f);
+    float sig = 1.0f / (1.0f + exp(-gv));
+    out[gid] = a[gid] * sig;
+}
+
+kernel void orvex_sigmoid_mul_bwd_f32(
+    device const float* a [[buffer(0)]],
+    device const float* gate [[buffer(1)]],
+    device const float* dy [[buffer(2)]],
+    device float* da [[buffer(3)]],
+    device float* dgate [[buffer(4)]],
+    constant uint& N [[buffer(5)]],
+    constant uint& flags [[buffer(6)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= N) return;
+    float gv = clamp(gate[gid], -40.0f, 40.0f);
+    float sig = 1.0f / (1.0f + exp(-gv));
+    float d = dy[gid];
+    if (flags & 1u) da[gid] += d * sig;
+    if (flags & 2u) dgate[gid] += d * a[gid] * sig * (1.0f - sig);
+}
+
+struct LNParams {
+    uint rows;
+    uint cols;
+    float eps;
+};
+
+kernel void orvex_layer_norm_bwd_dx_f32(
+    device const float* x [[buffer(0)]],
+    device const float* gamma [[buffer(1)]],
+    device const float* dy [[buffer(2)]],
+    device float* dx [[buffer(3)]],
+    constant LNParams& p [[buffer(4)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]])
+{
+    if (row >= p.rows) return;
+    device const float* xr = x + row * p.cols;
+    device const float* dyr = dy + row * p.cols;
+    device float* dxr = dx + row * p.cols;
+    threadgroup float sh0[256];
+    threadgroup float sh1[256];
+
+    float s = 0.0f;
+    for (uint c = tid; c < p.cols; c += tpg) s += xr[c];
+    sh0[tid] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint st = tpg >> 1; st > 0; st >>= 1) {
+        if (tid < st) sh0[tid] += sh0[tid + st];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float mean = sh0[0] / float(p.cols);
+
+    float v = 0.0f;
+    for (uint c = tid; c < p.cols; c += tpg) {
+        float d = xr[c] - mean;
+        v += d * d;
+    }
+    sh0[tid] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint st = tpg >> 1; st > 0; st >>= 1) {
+        if (tid < st) sh0[tid] += sh0[tid + st];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inv_std = rsqrt(sh0[0] / float(p.cols) + p.eps);
+
+    float s1 = 0.0f, s2 = 0.0f;
+    for (uint c = tid; c < p.cols; c += tpg) {
+        float xn = (xr[c] - mean) * inv_std;
+        float dyg = dyr[c] * gamma[c];
+        s1 += dyg;
+        s2 += dyg * xn;
+    }
+    sh0[tid] = s1;
+    sh1[tid] = s2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint st = tpg >> 1; st > 0; st >>= 1) {
+        if (tid < st) { sh0[tid] += sh0[tid + st]; sh1[tid] += sh1[tid + st]; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float sum_dyg = sh0[0];
+    float sum_dyg_xn = sh1[0];
+    float inv_cols = 1.0f / float(p.cols);
+
+    for (uint c = tid; c < p.cols; c += tpg) {
+        float xn = (xr[c] - mean) * inv_std;
+        float dyg = dyr[c] * gamma[c];
+        dxr[c] += (dyg - (sum_dyg + xn * sum_dyg_xn) * inv_cols) * inv_std;
+    }
+}
+
+kernel void orvex_layer_norm_bwd_dgdb_f32(
+    device const float* x [[buffer(0)]],
+    device const float* dy [[buffer(1)]],
+    device float* dgamma [[buffer(2)]],
+    device float* dbeta [[buffer(3)]],
+    constant LNParams& p [[buffer(4)]],
+    constant uint& flags [[buffer(5)]],
+    uint col [[thread_position_in_grid]])
+{
+    if (col >= p.cols) return;
+    float sg = 0.0f, sb = 0.0f;
+    for (uint r = 0; r < p.rows; ++r) {
+        device const float* xr = x + r * p.cols;
+        float mean = 0.0f;
+        for (uint c = 0; c < p.cols; ++c) mean += xr[c];
+        mean /= float(p.cols);
+        float var = 0.0f;
+        for (uint c = 0; c < p.cols; ++c) { float d = xr[c] - mean; var += d * d; }
+        float inv_std = rsqrt(var / float(p.cols) + p.eps);
+        float dyv = dy[r * p.cols + col];
+        sg += dyv * (xr[col] - mean) * inv_std;
+        sb += dyv;
+    }
+    if (flags & 1u) dgamma[col] += sg;
+    if (flags & 2u) dbeta[col] += sb;
+}
+
+struct GrpoParams {
+    uint rows;
+    uint vocab;
+    float clip_eps;
+    float kl_coef;
+    uint compute_grad;
+};
+
+kernel void orvex_grpo_loss_f32(
+    device const float* logits [[buffer(0)]],
+    device const float* old_lp [[buffer(1)]],
+    device const float* ref_lp [[buffer(2)]],
+    device const int* actions [[buffer(3)]],
+    device const float* advs [[buffer(4)]],
+    device float* row_losses [[buffer(5)]],
+    device float* row_kls [[buffer(6)]],
+    device float* dlogits [[buffer(7)]],
+    constant GrpoParams& p [[buffer(8)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]])
+{
+    if (row >= p.rows) return;
+    device const float* xr = logits + row * p.vocab;
+    threadgroup float sh[256];
+
+    float lmax = -INFINITY;
+    for (uint v = tid; v < p.vocab; v += tpg) lmax = max(lmax, xr[v]);
+    sh[tid] = lmax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint st = tpg >> 1; st > 0; st >>= 1) {
+        if (tid < st) sh[tid] = max(sh[tid], sh[tid + st]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float mx = sh[0];
+
+    float lsum = 0.0f;
+    for (uint v = tid; v < p.vocab; v += tpg) lsum += exp(xr[v] - mx);
+    sh[tid] = lsum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint st = tpg >> 1; st > 0; st >>= 1) {
+        if (tid < st) sh[tid] += sh[tid + st];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float sum_exp = sh[0];
+    float log_z = mx + log(sum_exp);
+    int a = actions[row];
+    float logp = xr[a] - log_z;
+    float raw_ratio_exp = logp - old_lp[row];
+    bool ratio_clamped = (raw_ratio_exp < -10.0f || raw_ratio_exp > 10.0f);
+    float ratio = exp(clamp(raw_ratio_exp, -10.0f, 10.0f));
+    float clipped = clamp(ratio, 1.0f - p.clip_eps, 1.0f + p.clip_eps);
+    float adv = advs[row];
+    float surr1 = ratio * adv;
+    float surr2 = clipped * adv;
+    bool use_unclipped = (surr1 <= surr2);
+    float pg_loss = -(use_unclipped ? surr1 : surr2);
+
+    float raw_delta = ref_lp[row] - logp;
+    bool kl_clamped = (raw_delta < -10.0f || raw_delta > 10.0f);
+    float delta = clamp(raw_delta, -10.0f, 10.0f);
+    float exp_delta = exp(delta);
+    float kl = exp_delta - delta - 1.0f;
+
+    if (tid == 0) {
+        row_losses[row] = pg_loss + p.kl_coef * kl;
+        row_kls[row] = kl;
+    }
+    if (p.compute_grad) {
+        float d_loss_d_logp = 0.0f;
+        if (use_unclipped && !ratio_clamped) d_loss_d_logp += -ratio * adv;
+        if (!kl_clamped) d_loss_d_logp += p.kl_coef * (1.0f - exp_delta);
+        float coeff = d_loss_d_logp / float(p.rows);
+        float inv_sum = 1.0f / sum_exp;
+        device float* dr = dlogits + row * p.vocab;
+        for (uint v = tid; v < p.vocab; v += tpg) {
+            float pr = exp(xr[v] - mx) * inv_sum;
+            float dlogp_dz = ((int(v) == a) ? 1.0f : 0.0f) - pr;
+            dr[v] += coeff * dlogp_dz;
+        }
+    }
+}
+
+kernel void orvex_q4_embed_lookup_f32(
+    device const uchar* packed [[buffer(0)]],
+    device const half* scales [[buffer(1)]],
+    device const int* ids [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant int& S [[buffer(4)]],
+    constant int& V [[buffer(5)]],
+    constant int& D [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    int d = int(gid.x);
+    int s = int(gid.y);
+    if (s >= S || d >= D) return;
+    int id = clamp(ids[s], 0, V - 1);
+    int g = d >> 6;
+    int in_g = d & 63;
+    int G = D >> 6;
+    float sc = float(scales[id * G + g]);
+    uchar pk = packed[id * (D >> 1) + (d >> 1)];
+    int q = ((in_g & 1) == 0) ? int(pk & 0x0Fu) : int(pk >> 4);
+    out[s * D + d] = float(q - 8) * sc;
+}
+
+kernel void orvex_deltanet_conv1d_silu_f32(
+    device const float* x [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device float* pre_out [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant int& S [[buffer(4)]],
+    constant int& C [[buffer(5)]],
+    constant int& K [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    int c = int(gid.x);
+    int t = int(gid.y);
+    if (t >= S || c >= C) return;
+    float acc = 0.0f;
+    device const float* wc = w + c * K;
+    for (int k = 0; k < K; ++k) {
+        int src_t = t - (K - 1 - k);
+        if (src_t >= 0) acc += x[src_t * C + c] * wc[k];
+    }
+    pre_out[t * C + c] = acc;
+    float sig = 1.0f / (1.0f + exp(-clamp(acc, -40.0f, 40.0f)));
+    out[t * C + c] = acc * sig;
+}
+
+kernel void orvex_deltanet_conv1d_silu_bwd_f32(
+    device const float* pre [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device const float* dy [[buffer(2)]],
+    device float* dx [[buffer(3)]],
+    constant int& S [[buffer(4)]],
+    constant int& C [[buffer(5)]],
+    constant int& K [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    int c = int(gid.x);
+    int src_t = int(gid.y);
+    if (src_t >= S || c >= C) return;
+    float acc = 0.0f;
+    device const float* wc = w + c * K;
+    for (int k = 0; k < K; ++k) {
+        int t = src_t + (K - 1 - k);
+        if (t >= 0 && t < S) {
+            float v = pre[t * C + c];
+            float sig = 1.0f / (1.0f + exp(-clamp(v, -40.0f, 40.0f)));
+            float dpre = dy[t * C + c] * sig * (1.0f + v * (1.0f - sig));
+            acc += dpre * wc[k];
+        }
+    }
+    dx[src_t * C + c] += acc;
+}
+
+struct PartialRopeParams {
+    int S;
+    int num_heads;
+    int head_dim;
+    int rotary_dim;
+    float theta;
+    float eps;
+};
+
+kernel void orvex_head_rms_partial_rope_f32(
+    device const float* x [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    device float* inv_rms_out [[buffer(3)]],
+    constant PartialRopeParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tpg_v [[threads_per_threadgroup]])
+{
+    uint tpg = tpg_v.x;
+    int t = int(tgid.x);
+    int h = int(tgid.y);
+    if (t >= p.S || h >= p.num_heads) return;
+    int D = p.num_heads * p.head_dim;
+    device const float* xh = x + t * D + h * p.head_dim;
+    device float* oh = out + t * D + h * p.head_dim;
+    threadgroup float sh[256];
+    float sq = 0.0f;
+    for (int d = int(tid); d < p.head_dim; d += int(tpg)) sq += xh[d] * xh[d];
+    sh[tid] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint st = tpg >> 1; st > 0; st >>= 1) {
+        if (tid < st) sh[tid] += sh[tid + st];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inv = rsqrt(sh[0] / float(p.head_dim) + p.eps);
+    if (tid == 0) inv_rms_out[t * p.num_heads + h] = inv;
+    for (int d = int(tid); d < p.head_dim; d += int(tpg)) {
+        oh[d] = xh[d] * inv * w[d];
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    int half_r = p.rotary_dim >> 1;
+    for (int j = int(tid); j < half_r; j += int(tpg)) {
+        float freq = pow(p.theta, -2.0f * float(j) / float(p.rotary_dim));
+        float ang = float(t) * freq;
+        float cs = cos(ang), sn = sin(ang);
+        float x0 = oh[j], x1 = oh[j + half_r];
+        oh[j] = x0 * cs - x1 * sn;
+        oh[j + half_r] = x0 * sn + x1 * cs;
+    }
+}
+
+kernel void orvex_head_rms_partial_rope_bwd_f32(
+    device const float* x [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device const float* inv_rms [[buffer(2)]],
+    device const float* dy [[buffer(3)]],
+    device float* dx [[buffer(4)]],
+    constant PartialRopeParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tpg_v [[threads_per_threadgroup]])
+{
+    uint tpg = tpg_v.x;
+    int t = int(tgid.x);
+    int h = int(tgid.y);
+    if (t >= p.S || h >= p.num_heads) return;
+    int D = p.num_heads * p.head_dim;
+    device const float* xh = x + t * D + h * p.head_dim;
+    device const float* dyh = dy + t * D + h * p.head_dim;
+    device float* dxh = dx + t * D + h * p.head_dim;
+    threadgroup float tmp[512];
+    threadgroup float sh[256];
+    for (int d = int(tid); d < p.head_dim; d += int(tpg)) tmp[d] = dyh[d];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int half_r = p.rotary_dim >> 1;
+    for (int j = int(tid); j < half_r; j += int(tpg)) {
+        float freq = pow(p.theta, -2.0f * float(j) / float(p.rotary_dim));
+        float ang = float(t) * freq;
+        float cs = cos(ang), sn = sin(ang);
+        float g0 = tmp[j], g1 = tmp[j + half_r];
+        tmp[j] = g0 * cs + g1 * sn;
+        tmp[j + half_r] = -g0 * sn + g1 * cs;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float dot = 0.0f;
+    for (int d = int(tid); d < p.head_dim; d += int(tpg)) dot += tmp[d] * w[d] * xh[d];
+    sh[tid] = dot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint st = tpg >> 1; st > 0; st >>= 1) {
+        if (tid < st) sh[tid] += sh[tid + st];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inv = inv_rms[t * p.num_heads + h];
+    float coeff = (sh[0] * inv * inv * inv) / float(p.head_dim);
+    for (int d = int(tid); d < p.head_dim; d += int(tpg)) {
+        dxh[d] += tmp[d] * w[d] * inv - xh[d] * coeff;
+    }
+}
+
+struct DeltaNetParams {
+    int S;
+    int n_kh;
+    int kd;
+    int n_vh;
+    int vd;
+    float eps;
+    int head_offset;
+    int flags;
+};
+
+kernel void orvex_gated_deltanet_fwd_f32(
+    device const float* qkv [[buffer(0)]],
+    device const float* z [[buffer(1)]],
+    device const float* a [[buffer(2)]],
+    device const float* b [[buffer(3)]],
+    device const float* A_log [[buffer(4)]],
+    device const float* dt_bias [[buffer(5)]],
+    device const float* norm_w [[buffer(6)]],
+    device float* raw_out [[buffer(7)]],
+    device float* out [[buffer(8)]],
+    device float* state_buf [[buffer(9)]],
+    constant DeltaNetParams& p [[buffer(10)]],
+    uint h_u [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]])
+{
+    int h = int(h_u);
+    if (h >= p.n_vh) return;
+    int ratio = p.n_vh / p.n_kh;
+    int kh = h / ratio;
+    int q_dim = p.n_kh * p.kd;
+    int k_dim = q_dim;
+    int v_dim = p.n_vh * p.vd;
+    int total_qkv = q_dim + k_dim + v_dim;
+    float q_scale = rsqrt(float(p.kd));
+    float neg_A = -exp(A_log[h]);
+    float dtb = dt_bias[h];
+
+    device float* S_mat = state_buf + h * (p.kd * p.vd);
+    for (int i = int(tid); i < p.kd * p.vd; i += int(tpg)) S_mat[i] = 0.0f;
+    threadgroup float qn[256];
+    threadgroup float kn[256];
+    threadgroup float sh0[256];
+    threadgroup float sh1[256];
+    threadgroup_barrier(mem_flags::mem_device);
+
+    for (int t = 0; t < p.S; ++t) {
+        device const float* row = qkv + t * total_qkv;
+        device const float* qt = row + kh * p.kd;
+        device const float* kt = row + q_dim + kh * p.kd;
+        device const float* vt = row + q_dim + k_dim + h * p.vd;
+
+        float qsq = 0.0f, ksq = 0.0f;
+        for (int d = int(tid); d < p.kd; d += int(tpg)) {
+            qsq += qt[d] * qt[d];
+            ksq += kt[d] * kt[d];
+        }
+        sh0[tid] = qsq;
+        sh1[tid] = ksq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint st = tpg >> 1; st > 0; st >>= 1) {
+            if (tid < st) { sh0[tid] += sh0[tid + st]; sh1[tid] += sh1[tid + st]; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float iq = q_scale * rsqrt(sh0[0] + 1e-12f);
+        float ik = rsqrt(sh1[0] + 1e-12f);
+        for (int d = int(tid); d < p.kd; d += int(tpg)) {
+            qn[d] = qt[d] * iq;
+            kn[d] = kt[d] * ik;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float av = a[t * p.n_vh + h] + dtb;
+        float sp_a = (av > 20.0f) ? av : log(1.0f + exp(max(av, -40.0f)));
+        float dec = exp(clamp(neg_A * sp_a, -30.0f, 0.0f));
+        float bv = b[t * p.n_vh + h];
+        float beta = 1.0f / (1.0f + exp(-clamp(bv, -40.0f, 40.0f)));
+
+        float ro_j = 0.0f;
+        if (int(tid) < p.vd) {
+            int j = int(tid);
+            float vpred = 0.0f;
+            for (int i = 0; i < p.kd; ++i) {
+                float sv = S_mat[i * p.vd + j] * dec;
+                S_mat[i * p.vd + j] = sv;
+                vpred = fma(sv, kn[i], vpred);
+            }
+            float err = vt[j] - vpred;
+            for (int i = 0; i < p.kd; ++i) {
+                float sv = fma(beta * kn[i], err, S_mat[i * p.vd + j]);
+                S_mat[i * p.vd + j] = sv;
+                ro_j = fma(sv, qn[i], ro_j);
+            }
+            raw_out[t * v_dim + h * p.vd + j] = ro_j;
+        }
+        sh0[tid] = (int(tid) < p.vd) ? (ro_j * ro_j) : 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint st = tpg >> 1; st > 0; st >>= 1) {
+            if (tid < st) sh0[tid] += sh0[tid + st];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (int(tid) < p.vd) {
+            int j = int(tid);
+            float inv_r = rsqrt(sh0[0] / float(p.vd) + p.eps);
+            float zv = z[t * v_dim + h * p.vd + j];
+            float silu_z = zv / (1.0f + exp(-clamp(zv, -40.0f, 40.0f)));
+            out[t * v_dim + h * p.vd + j] = ro_j * inv_r * norm_w[j] * silu_z;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void orvex_gated_deltanet_bwd_chunk_f32(
+    device const float* qkv [[buffer(0)]],
+    device const float* z [[buffer(1)]],
+    device const float* a [[buffer(2)]],
+    device const float* b [[buffer(3)]],
+    device const float* A_log [[buffer(4)]],
+    device const float* dt_bias [[buffer(5)]],
+    device const float* norm_w [[buffer(6)]],
+    device const float* raw_out [[buffer(7)]],
+    device const float* dy [[buffer(8)]],
+    device float* states_hist [[buffer(9)]],
+    device float* dS_buf [[buffer(10)]],
+    device float* dq_vh [[buffer(11)]],
+    device float* dk_vh [[buffer(12)]],
+    device float* dqkv [[buffer(13)]],
+    device float* dz [[buffer(14)]],
+    device float* da [[buffer(15)]],
+    device float* db [[buffer(16)]],
+    constant DeltaNetParams& p [[buffer(17)]],
+    uint local_h_u [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]])
+{
+    int local_h = int(local_h_u);
+    int h = p.head_offset + local_h;
+    if (h >= p.n_vh) return;
+    int ratio = p.n_vh / p.n_kh;
+    int kh = h / ratio;
+    int q_dim = p.n_kh * p.kd;
+    int k_dim = q_dim;
+    int v_dim = p.n_vh * p.vd;
+    int total_qkv = q_dim + k_dim + v_dim;
+    float q_scale = rsqrt(float(p.kd));
+    float neg_A = -exp(A_log[h]);
+    float dtb = dt_bias[h];
+
+    size_t mat_sz = size_t(p.kd) * size_t(p.vd);
+    device float* S_hist = states_hist + size_t(local_h) * size_t(p.S) * mat_sz;
+    device float* dS = dS_buf + size_t(local_h) * mat_sz;
+
+    threadgroup float qn[256];
+    threadgroup float kn[256];
+    threadgroup float dro[256];
+    threadgroup float dv_sh[256];
+    threadgroup float err_sh[256];
+    threadgroup float dqn_sh[256];
+    threadgroup float dkn_sh[256];
+    threadgroup float sh0[256];
+    threadgroup float sh1[256];
+
+    for (size_t i = tid; i < mat_sz; i += tpg) dS[i] = 0.0f;
+
+    for (int t = 0; t < p.S; ++t) {
+        device const float* row = qkv + t * total_qkv;
+        device const float* qt = row + kh * p.kd;
+        device const float* kt = row + q_dim + kh * p.kd;
+        device const float* vt = row + q_dim + k_dim + h * p.vd;
+
+        float qsq = 0.0f, ksq = 0.0f;
+        for (int d = int(tid); d < p.kd; d += int(tpg)) {
+            qsq += qt[d] * qt[d];
+            ksq += kt[d] * kt[d];
+        }
+        sh0[tid] = qsq;
+        sh1[tid] = ksq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint st = tpg >> 1; st > 0; st >>= 1) {
+            if (tid < st) { sh0[tid] += sh0[tid + st]; sh1[tid] += sh1[tid + st]; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float ik = rsqrt(sh1[0] + 1e-12f);
+        for (int d = int(tid); d < p.kd; d += int(tpg)) kn[d] = kt[d] * ik;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float av = a[t * p.n_vh + h] + dtb;
+        float sp_a = (av > 20.0f) ? av : log(1.0f + exp(max(av, -40.0f)));
+        float dec = exp(clamp(neg_A * sp_a, -30.0f, 0.0f));
+        float bv = b[t * p.n_vh + h];
+        float beta = 1.0f / (1.0f + exp(-clamp(bv, -40.0f, 40.0f)));
+
+        device float* S_cur = S_hist + size_t(t) * mat_sz;
+        device const float* S_prev = (t > 0) ? (S_hist + size_t(t - 1) * mat_sz) : nullptr;
+        if (int(tid) < p.vd) {
+            int j = int(tid);
+            float vpred = 0.0f;
+            for (int i = 0; i < p.kd; ++i) {
+                float sv = (t > 0 ? S_prev[i * p.vd + j] : 0.0f) * dec;
+                S_cur[i * p.vd + j] = sv;
+                vpred = fma(sv, kn[i], vpred);
+            }
+            float err = vt[j] - vpred;
+            for (int i = 0; i < p.kd; ++i) {
+                S_cur[i * p.vd + j] = fma(beta * kn[i], err, S_cur[i * p.vd + j]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+    }
+
+    for (int t = p.S - 1; t >= 0; --t) {
+        device const float* ro = raw_out + t * v_dim + h * p.vd;
+        device const float* zt = z + t * v_dim + h * p.vd;
+        device const float* dyt = dy + t * v_dim + h * p.vd;
+
+        float osq = 0.0f;
+        if (int(tid) < p.vd) osq = ro[tid] * ro[tid];
+        sh0[tid] = osq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint st = tpg >> 1; st > 0; st >>= 1) {
+            if (tid < st) sh0[tid] += sh0[tid + st];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float inv_r = rsqrt(sh0[0] / float(p.vd) + p.eps);
+
+        float dot_g = 0.0f;
+        if (int(tid) < p.vd) {
+            int j = int(tid);
+            float zv = zt[j];
+            float sig = 1.0f / (1.0f + exp(-clamp(zv, -40.0f, 40.0f)));
+            float silu_z = zv * sig;
+            if (p.flags & 2) {
+                float dsilu = sig * (1.0f + zv * (1.0f - sig));
+                dz[t * v_dim + h * p.vd + j] += dyt[j] * ro[j] * inv_r * norm_w[j] * dsilu;
+            }
+            dot_g = (dyt[j] * silu_z * norm_w[j]) * ro[j];
+        }
+        sh0[tid] = dot_g;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint st = tpg >> 1; st > 0; st >>= 1) {
+            if (tid < st) sh0[tid] += sh0[tid + st];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float coeff = (sh0[0] * inv_r * inv_r * inv_r) / float(p.vd);
+        if (int(tid) < p.vd) {
+            int j = int(tid);
+            float zv = zt[j];
+            float silu_z = zv / (1.0f + exp(-clamp(zv, -40.0f, 40.0f)));
+            dro[j] = dyt[j] * silu_z * norm_w[j] * inv_r - ro[j] * coeff;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if ((p.flags & (1 | 4 | 8)) == 0) continue;
+
+        device const float* row = qkv + t * total_qkv;
+        device const float* qt = row + kh * p.kd;
+        device const float* kt = row + q_dim + kh * p.kd;
+        device const float* vt = row + q_dim + k_dim + h * p.vd;
+
+        float qsq = 0.0f, ksq = 0.0f;
+        for (int d = int(tid); d < p.kd; d += int(tpg)) {
+            qsq += qt[d] * qt[d];
+            ksq += kt[d] * kt[d];
+        }
+        sh0[tid] = qsq;
+        sh1[tid] = ksq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint st = tpg >> 1; st > 0; st >>= 1) {
+            if (tid < st) { sh0[tid] += sh0[tid + st]; sh1[tid] += sh1[tid + st]; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float iq = q_scale * rsqrt(sh0[0] + 1e-12f);
+        float ik = rsqrt(sh1[0] + 1e-12f);
+        for (int d = int(tid); d < p.kd; d += int(tpg)) {
+            qn[d] = qt[d] * iq;
+            kn[d] = kt[d] * ik;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float av = a[t * p.n_vh + h] + dtb;
+        float sp_a = (av > 20.0f) ? av : log(1.0f + exp(max(av, -40.0f)));
+        float dsp_da = (av > 20.0f) ? 1.0f : ((av < -40.0f) ? 0.0f : (1.0f / (1.0f + exp(-av))));
+        float raw_g = neg_A * sp_a;
+        bool g_clamped = (raw_g < -30.0f || raw_g > 0.0f);
+        float dec = exp(clamp(raw_g, -30.0f, 0.0f));
+        float bv = b[t * p.n_vh + h];
+        bool b_clamped = (bv < -40.0f || bv > 40.0f);
+        float beta = 1.0f / (1.0f + exp(-clamp(bv, -40.0f, 40.0f)));
+
+        device const float* S_t = S_hist + size_t(t) * mat_sz;
+        device const float* S_prev = (t > 0) ? (S_hist + size_t(t - 1) * mat_sz) : nullptr;
+
+        if (int(tid) < p.kd) {
+            int i = int(tid);
+            float acc = 0.0f;
+            for (int j = 0; j < p.vd; ++j) acc = fma(S_t[i * p.vd + j], dro[j], acc);
+            dqn_sh[i] = acc;
+        }
+        if (int(tid) < p.vd) {
+            int j = int(tid);
+            float u_j = 0.0f;
+            float vpred = 0.0f;
+            for (int i = 0; i < p.kd; ++i) {
+                float dsv = fma(qn[i], dro[j], dS[i * p.vd + j]);
+                dS[i * p.vd + j] = dsv;
+                u_j = fma(kn[i], dsv, u_j);
+                float sprev = (t > 0 ? S_prev[i * p.vd + j] : 0.0f) * dec;
+                vpred = fma(sprev, kn[i], vpred);
+            }
+            float dv_j = beta * u_j;
+            dv_sh[j] = dv_j;
+            err_sh[j] = vt[j] - vpred;
+            if (p.flags & 1) dqkv[t * total_qkv + q_dim + k_dim + h * p.vd + j] += dv_j;
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float dot_q = 0.0f;
+        if (int(tid) < p.kd) dot_q = dqn_sh[tid] * qn[tid];
+        sh0[tid] = dot_q;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint st = tpg >> 1; st > 0; st >>= 1) {
+            if (tid < st) sh0[tid] += sh0[tid + st];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if ((p.flags & 1) && int(tid) < p.kd) {
+            int d = int(tid);
+            dq_vh[(t * p.n_vh + h) * p.kd + d] = iq * (dqn_sh[d] - (sh0[0] / (q_scale * q_scale)) * qn[d]);
+        }
+
+        if (int(tid) < p.kd) {
+            int i = int(tid);
+            float dkn_v = 0.0f;
+            for (int j = 0; j < p.vd; ++j) {
+                float dsv = dS[i * p.vd + j];
+                float sprev = (t > 0 ? S_prev[i * p.vd + j] : 0.0f) * dec;
+                dkn_v += beta * dsv * err_sh[j] - sprev * dv_sh[j];
+            }
+            dkn_sh[i] = dkn_v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float dot_k = 0.0f;
+        if (int(tid) < p.kd) dot_k = dkn_sh[tid] * kn[tid];
+        sh0[tid] = dot_k;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint st = tpg >> 1; st > 0; st >>= 1) {
+            if (tid < st) sh0[tid] += sh0[tid + st];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if ((p.flags & 1) && int(tid) < p.kd) {
+            int d = int(tid);
+            dk_vh[(t * p.n_vh + h) * p.kd + d] = ik * (dkn_sh[d] - sh0[0] * kn[d]);
+        }
+
+        float dbeta_local = 0.0f;
+        float ddec_local = 0.0f;
+        if (int(tid) < p.vd) {
+            int j = int(tid);
+            dbeta_local = (dv_sh[j] / max(beta, 1e-12f)) * err_sh[j];
+            for (int i = 0; i < p.kd; ++i) {
+                float ds_dec = dS[i * p.vd + j] - kn[i] * dv_sh[j];
+                if (t > 0) ddec_local = fma(ds_dec, S_prev[i * p.vd + j], ddec_local);
+                dS[i * p.vd + j] = ds_dec * dec;
+            }
+        }
+        sh0[tid] = dbeta_local;
+        sh1[tid] = ddec_local;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint st = tpg >> 1; st > 0; st >>= 1) {
+            if (tid < st) { sh0[tid] += sh0[tid + st]; sh1[tid] += sh1[tid + st]; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid == 0) {
+            if ((p.flags & 8) && !b_clamped) db[t * p.n_vh + h] += sh0[0] * beta * (1.0f - beta);
+            if ((p.flags & 4) && !g_clamped) da[t * p.n_vh + h] += sh1[0] * dec * neg_A * dsp_da;
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+    }
+}
+
+kernel void orvex_deltanet_reduce_qk_f32(
+    device const float* dq_vh [[buffer(0)]],
+    device const float* dk_vh [[buffer(1)]],
+    device float* dqkv [[buffer(2)]],
+    constant DeltaNetParams& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    int idx = int(gid.x);
+    int t = int(gid.y);
+    int q_dim = p.n_kh * p.kd;
+    if (t >= p.S || idx >= q_dim) return;
+    int kh = idx / p.kd;
+    int d = idx % p.kd;
+    int ratio = p.n_vh / p.n_kh;
+    int total_qkv = q_dim + q_dim + p.n_vh * p.vd;
+    float sq = 0.0f, sk = 0.0f;
+    for (int r = 0; r < ratio; ++r) {
+        int h = kh * ratio + r;
+        sq += dq_vh[(t * p.n_vh + h) * p.kd + d];
+        sk += dk_vh[(t * p.n_vh + h) * p.kd + d];
+    }
+    dqkv[t * total_qkv + idx] += sq;
+    dqkv[t * total_qkv + q_dim + idx] += sk;
+}
 )";
 
 struct MetalState {
@@ -932,7 +1784,25 @@ struct MetalState {
     id<MTLComputePipelineState> pso_split_swiglu_f16 = nil;
     id<MTLComputePipelineState> pso_add_f16 = nil;
     id<MTLComputePipelineState> pso_gelu = nil;
+    id<MTLComputePipelineState> pso_gelu_bwd = nil;
+    id<MTLComputePipelineState> pso_relu = nil;
+    id<MTLComputePipelineState> pso_relu_bwd = nil;
+    id<MTLComputePipelineState> pso_scale = nil;
+    id<MTLComputePipelineState> pso_scale_add = nil;
+    id<MTLComputePipelineState> pso_sigmoid_mul = nil;
+    id<MTLComputePipelineState> pso_sigmoid_mul_bwd = nil;
     id<MTLComputePipelineState> pso_layer_norm = nil;
+    id<MTLComputePipelineState> pso_layer_norm_bwd_dx = nil;
+    id<MTLComputePipelineState> pso_layer_norm_bwd_dgdb = nil;
+    id<MTLComputePipelineState> pso_grpo = nil;
+    id<MTLComputePipelineState> pso_q4_embed = nil;
+    id<MTLComputePipelineState> pso_dn_conv = nil;
+    id<MTLComputePipelineState> pso_dn_conv_bwd = nil;
+    id<MTLComputePipelineState> pso_head_rms_rope = nil;
+    id<MTLComputePipelineState> pso_head_rms_rope_bwd = nil;
+    id<MTLComputePipelineState> pso_dn_fwd = nil;
+    id<MTLComputePipelineState> pso_dn_bwd = nil;
+    id<MTLComputePipelineState> pso_dn_reduce_qk = nil;
     id<MTLComputePipelineState> pso_conv2d = nil;
     id<MTLComputePipelineState> pso_conv2d_bwd_dx = nil;
     id<MTLComputePipelineState> pso_conv2d_bwd_dw = nil;
@@ -1055,7 +1925,25 @@ bool initialize() {
         st.pso_split_swiglu_f16 = make_pso(st.builtin_lib, @"orvex_split_swiglu_f16");
         st.pso_add_f16 = make_pso(st.builtin_lib, @"orvex_add_f16_vec4");
         st.pso_gelu = make_pso(st.builtin_lib, @"orvex_gelu_f32");
+        st.pso_gelu_bwd = make_pso(st.builtin_lib, @"orvex_gelu_bwd_f32");
+        st.pso_relu = make_pso(st.builtin_lib, @"orvex_relu_f32");
+        st.pso_relu_bwd = make_pso(st.builtin_lib, @"orvex_relu_bwd_f32");
+        st.pso_scale = make_pso(st.builtin_lib, @"orvex_scale_f32");
+        st.pso_scale_add = make_pso(st.builtin_lib, @"orvex_scale_add_inplace_f32");
+        st.pso_sigmoid_mul = make_pso(st.builtin_lib, @"orvex_sigmoid_mul_f32");
+        st.pso_sigmoid_mul_bwd = make_pso(st.builtin_lib, @"orvex_sigmoid_mul_bwd_f32");
         st.pso_layer_norm = make_pso(st.builtin_lib, @"orvex_layer_norm_f32");
+        st.pso_layer_norm_bwd_dx = make_pso(st.builtin_lib, @"orvex_layer_norm_bwd_dx_f32");
+        st.pso_layer_norm_bwd_dgdb = make_pso(st.builtin_lib, @"orvex_layer_norm_bwd_dgdb_f32");
+        st.pso_grpo = make_pso(st.builtin_lib, @"orvex_grpo_loss_f32");
+        st.pso_q4_embed = make_pso(st.builtin_lib, @"orvex_q4_embed_lookup_f32");
+        st.pso_dn_conv = make_pso(st.builtin_lib, @"orvex_deltanet_conv1d_silu_f32");
+        st.pso_dn_conv_bwd = make_pso(st.builtin_lib, @"orvex_deltanet_conv1d_silu_bwd_f32");
+        st.pso_head_rms_rope = make_pso(st.builtin_lib, @"orvex_head_rms_partial_rope_f32");
+        st.pso_head_rms_rope_bwd = make_pso(st.builtin_lib, @"orvex_head_rms_partial_rope_bwd_f32");
+        st.pso_dn_fwd = make_pso(st.builtin_lib, @"orvex_gated_deltanet_fwd_f32");
+        st.pso_dn_bwd = make_pso(st.builtin_lib, @"orvex_gated_deltanet_bwd_chunk_f32");
+        st.pso_dn_reduce_qk = make_pso(st.builtin_lib, @"orvex_deltanet_reduce_qk_f32");
         st.pso_conv2d = make_pso(st.builtin_lib, @"orvex_conv2d_f32");
         st.pso_conv2d_bwd_dx = make_pso(st.builtin_lib, @"orvex_conv2d_bwd_dx_f32");
         st.pso_conv2d_bwd_dw = make_pso(st.builtin_lib, @"orvex_conv2d_bwd_dw_f32");
@@ -1077,12 +1965,9 @@ orvx_device_info_t device_info() {
     if (!is_available()) return info;
     @autoreleasepool {
         NSString* name = [state().device name];
-        std::snprintf(info.name, sizeof(info.name), "%s (Metal 4 Unified)", [name UTF8String]);
+        std::snprintf(info.name, sizeof(info.name), "%s (Metal Unified)", [name UTF8String]);
         info.memory_bytes = [state().device recommendedMaxWorkingSetSize];
-        info.compute_units = 8;
-        info.peak_fp32_gflops = 3500.0;
-        info.bandwidth_gbps = 120.0;
-        info.zero_copy = 1;
+        info.zero_copy = [state().device hasUnifiedMemory] ? 1 : 0;
     }
     return info;
 }
@@ -1881,6 +2766,440 @@ void conv2d_backward_f32(const orvx_buffer_t& input, const orvx_buffer_t& weight
 
 void sync() {
     if (state().graph_active) end_graph_and_sync();
+}
+
+void gelu_backward_f32(const orvx_buffer_t& x, const orvx_buffer_t& dy, const orvx_buffer_t& dx, size_t n) {
+    if (!is_available() || n == 0) return;
+    @autoreleasepool {
+        EncoderScope scope;
+        [scope.enc setComputePipelineState:state().pso_gelu_bwd];
+        id<MTLBuffer> bx = nil, bdy = nil, bdx = nil; NSUInteger ox = 0, ody = 0, odx = 0;
+        resolve_mtl(x, bx, ox); resolve_mtl(dy, bdy, ody); resolve_mtl(dx, bdx, odx);
+        uint32_t N = static_cast<uint32_t>(n);
+        [scope.enc setBuffer:bx offset:ox atIndex:0];
+        [scope.enc setBuffer:bdy offset:ody atIndex:1];
+        [scope.enc setBuffer:bdx offset:odx atIndex:2];
+        [scope.enc setBytes:&N length:sizeof(N) atIndex:3];
+        [scope.enc dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+}
+
+void relu_f32(const orvx_buffer_t& x, const orvx_buffer_t& out, size_t n) {
+    if (!is_available() || n == 0) return;
+    @autoreleasepool {
+        EncoderScope scope;
+        [scope.enc setComputePipelineState:state().pso_relu];
+        id<MTLBuffer> bx = nil, bo = nil; NSUInteger ox = 0, oo = 0;
+        resolve_mtl(x, bx, ox); resolve_mtl(out, bo, oo);
+        uint32_t N = static_cast<uint32_t>(n);
+        [scope.enc setBuffer:bx offset:ox atIndex:0];
+        [scope.enc setBuffer:bo offset:oo atIndex:1];
+        [scope.enc setBytes:&N length:sizeof(N) atIndex:2];
+        [scope.enc dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+}
+
+void relu_backward_f32(const orvx_buffer_t& x, const orvx_buffer_t& dy, const orvx_buffer_t& dx, size_t n) {
+    if (!is_available() || n == 0) return;
+    @autoreleasepool {
+        EncoderScope scope;
+        [scope.enc setComputePipelineState:state().pso_relu_bwd];
+        id<MTLBuffer> bx = nil, bdy = nil, bdx = nil; NSUInteger ox = 0, ody = 0, odx = 0;
+        resolve_mtl(x, bx, ox); resolve_mtl(dy, bdy, ody); resolve_mtl(dx, bdx, odx);
+        uint32_t N = static_cast<uint32_t>(n);
+        [scope.enc setBuffer:bx offset:ox atIndex:0];
+        [scope.enc setBuffer:bdy offset:ody atIndex:1];
+        [scope.enc setBuffer:bdx offset:odx atIndex:2];
+        [scope.enc setBytes:&N length:sizeof(N) atIndex:3];
+        [scope.enc dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+}
+
+void scale_f32(const orvx_buffer_t& x, const orvx_buffer_t& out, float scale, size_t n) {
+    if (!is_available() || n == 0) return;
+    @autoreleasepool {
+        EncoderScope scope;
+        [scope.enc setComputePipelineState:state().pso_scale];
+        id<MTLBuffer> bx = nil, bo = nil; NSUInteger ox = 0, oo = 0;
+        resolve_mtl(x, bx, ox); resolve_mtl(out, bo, oo);
+        uint32_t N = static_cast<uint32_t>(n);
+        [scope.enc setBuffer:bx offset:ox atIndex:0];
+        [scope.enc setBuffer:bo offset:oo atIndex:1];
+        [scope.enc setBytes:&scale length:sizeof(scale) atIndex:2];
+        [scope.enc setBytes:&N length:sizeof(N) atIndex:3];
+        [scope.enc dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+}
+
+void scale_add_inplace_f32(const orvx_buffer_t& dy, const orvx_buffer_t& dx, float scale, size_t n) {
+    if (!is_available() || n == 0) return;
+    @autoreleasepool {
+        EncoderScope scope;
+        [scope.enc setComputePipelineState:state().pso_scale_add];
+        id<MTLBuffer> bdy = nil, bdx = nil; NSUInteger ody = 0, odx = 0;
+        resolve_mtl(dy, bdy, ody); resolve_mtl(dx, bdx, odx);
+        uint32_t N = static_cast<uint32_t>(n);
+        [scope.enc setBuffer:bdy offset:ody atIndex:0];
+        [scope.enc setBuffer:bdx offset:odx atIndex:1];
+        [scope.enc setBytes:&scale length:sizeof(scale) atIndex:2];
+        [scope.enc setBytes:&N length:sizeof(N) atIndex:3];
+        [scope.enc dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+}
+
+void sigmoid_mul_f32(const orvx_buffer_t& a, const orvx_buffer_t& gate, const orvx_buffer_t& out, size_t n) {
+    if (!is_available() || n == 0) return;
+    @autoreleasepool {
+        EncoderScope scope;
+        [scope.enc setComputePipelineState:state().pso_sigmoid_mul];
+        id<MTLBuffer> ba = nil, bg = nil, bo = nil; NSUInteger oa = 0, og = 0, oo = 0;
+        resolve_mtl(a, ba, oa); resolve_mtl(gate, bg, og); resolve_mtl(out, bo, oo);
+        uint32_t N = static_cast<uint32_t>(n);
+        [scope.enc setBuffer:ba offset:oa atIndex:0];
+        [scope.enc setBuffer:bg offset:og atIndex:1];
+        [scope.enc setBuffer:bo offset:oo atIndex:2];
+        [scope.enc setBytes:&N length:sizeof(N) atIndex:3];
+        [scope.enc dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+}
+
+void sigmoid_mul_backward_f32(const orvx_buffer_t& a, const orvx_buffer_t& gate, const orvx_buffer_t& dy,
+                              const orvx_buffer_t* da, const orvx_buffer_t* dgate, size_t n) {
+    if (!is_available() || n == 0) return;
+    uint32_t flags = (da ? 1u : 0u) | (dgate ? 2u : 0u);
+    if (flags == 0) return;
+    @autoreleasepool {
+        EncoderScope scope;
+        [scope.enc setComputePipelineState:state().pso_sigmoid_mul_bwd];
+        id<MTLBuffer> ba = nil, bg = nil, bdy = nil, bda = nil, bdg = nil;
+        NSUInteger oa = 0, og = 0, ody = 0, oda = 0, odg = 0;
+        resolve_mtl(a, ba, oa); resolve_mtl(gate, bg, og); resolve_mtl(dy, bdy, ody);
+        if (da) resolve_mtl(*da, bda, oda); else { bda = ba; oda = oa; }
+        if (dgate) resolve_mtl(*dgate, bdg, odg); else { bdg = bg; odg = og; }
+        uint32_t N = static_cast<uint32_t>(n);
+        [scope.enc setBuffer:ba offset:oa atIndex:0];
+        [scope.enc setBuffer:bg offset:og atIndex:1];
+        [scope.enc setBuffer:bdy offset:ody atIndex:2];
+        [scope.enc setBuffer:bda offset:oda atIndex:3];
+        [scope.enc setBuffer:bdg offset:odg atIndex:4];
+        [scope.enc setBytes:&N length:sizeof(N) atIndex:5];
+        [scope.enc setBytes:&flags length:sizeof(flags) atIndex:6];
+        [scope.enc dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+}
+
+void layer_norm_backward_f32(const orvx_buffer_t& x, const orvx_buffer_t& gamma, const orvx_buffer_t& dy,
+                             const orvx_buffer_t* dx, const orvx_buffer_t* dgamma, const orvx_buffer_t* dbeta,
+                             int rows, int cols, float eps) {
+    if (!is_available() || rows <= 0 || cols <= 0) return;
+    struct { uint32_t rows, cols; float eps; } p = { static_cast<uint32_t>(rows), static_cast<uint32_t>(cols), eps };
+    @autoreleasepool {
+        EncoderScope scope;
+        id<MTLBuffer> bx = nil, bg = nil, bdy = nil;
+        NSUInteger ox = 0, og = 0, ody = 0;
+        resolve_mtl(x, bx, ox); resolve_mtl(gamma, bg, og); resolve_mtl(dy, bdy, ody);
+        if (dx) {
+            id<MTLBuffer> bdx = nil; NSUInteger odx = 0;
+            resolve_mtl(*dx, bdx, odx);
+            [scope.enc setComputePipelineState:state().pso_layer_norm_bwd_dx];
+            [scope.enc setBuffer:bx offset:ox atIndex:0];
+            [scope.enc setBuffer:bg offset:og atIndex:1];
+            [scope.enc setBuffer:bdy offset:ody atIndex:2];
+            [scope.enc setBuffer:bdx offset:odx atIndex:3];
+            [scope.enc setBytes:&p length:sizeof(p) atIndex:4];
+            NSUInteger tg = (cols >= 256) ? 256 : 64;
+            [scope.enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        }
+        uint32_t flags = (dgamma ? 1u : 0u) | (dbeta ? 2u : 0u);
+        if (flags) {
+            id<MTLBuffer> bdg = nil, bdb = nil; NSUInteger odg = 0, odb = 0;
+            if (dgamma) resolve_mtl(*dgamma, bdg, odg); else { bdg = bg; odg = og; }
+            if (dbeta) resolve_mtl(*dbeta, bdb, odb); else { bdb = bg; odb = og; }
+            [scope.enc setComputePipelineState:state().pso_layer_norm_bwd_dgdb];
+            [scope.enc setBuffer:bx offset:ox atIndex:0];
+            [scope.enc setBuffer:bdy offset:ody atIndex:1];
+            [scope.enc setBuffer:bdg offset:odg atIndex:2];
+            [scope.enc setBuffer:bdb offset:odb atIndex:3];
+            [scope.enc setBytes:&p length:sizeof(p) atIndex:4];
+            [scope.enc setBytes:&flags length:sizeof(flags) atIndex:5];
+            [scope.enc dispatchThreads:MTLSizeMake(static_cast<uint32_t>(cols), 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(std::min(cols, 256), 1, 1)];
+        }
+    }
+}
+
+void grpo_loss_f32(const orvx_buffer_t& policy_logits, const orvx_buffer_t& old_logprobs,
+                   const orvx_buffer_t& ref_logprobs, const orvx_buffer_t& actions_i32,
+                   const orvx_buffer_t& advantages, const orvx_buffer_t& row_losses,
+                   const orvx_buffer_t& row_kls, const orvx_buffer_t* dlogits,
+                   int rows, int vocab_size, float clip_eps, float kl_coef) {
+    if (!is_available() || rows <= 0 || vocab_size <= 0) return;
+    struct { uint32_t rows, vocab; float clip_eps, kl_coef; uint32_t compute_grad; } p = {
+        static_cast<uint32_t>(rows), static_cast<uint32_t>(vocab_size),
+        clip_eps, kl_coef, dlogits ? 1u : 0u
+    };
+    @autoreleasepool {
+        EncoderScope scope;
+        [scope.enc setComputePipelineState:state().pso_grpo];
+        id<MTLBuffer> bl = nil, bo = nil, br = nil, ba = nil, badv = nil, brl = nil, brk = nil, bdl = nil;
+        NSUInteger ol = 0, oo = 0, orf = 0, oa = 0, oadv = 0, orl = 0, ork = 0, odl = 0;
+        resolve_mtl(policy_logits, bl, ol); resolve_mtl(old_logprobs, bo, oo);
+        resolve_mtl(ref_logprobs, br, orf); resolve_mtl(actions_i32, ba, oa);
+        resolve_mtl(advantages, badv, oadv); resolve_mtl(row_losses, brl, orl);
+        resolve_mtl(row_kls, brk, ork);
+        if (dlogits) resolve_mtl(*dlogits, bdl, odl); else { bdl = bl; odl = ol; }
+        [scope.enc setBuffer:bl offset:ol atIndex:0];
+        [scope.enc setBuffer:bo offset:oo atIndex:1];
+        [scope.enc setBuffer:br offset:orf atIndex:2];
+        [scope.enc setBuffer:ba offset:oa atIndex:3];
+        [scope.enc setBuffer:badv offset:oadv atIndex:4];
+        [scope.enc setBuffer:brl offset:orl atIndex:5];
+        [scope.enc setBuffer:brk offset:ork atIndex:6];
+        [scope.enc setBuffer:bdl offset:odl atIndex:7];
+        [scope.enc setBytes:&p length:sizeof(p) atIndex:8];
+        NSUInteger tg = (vocab_size >= 256) ? 256 : 64;
+        [scope.enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    }
+}
+
+void q4_embed_lookup_f32(const orvx_buffer_t& packed, const orvx_buffer_t& scales,
+                         const orvx_buffer_t& ids_i32, const orvx_buffer_t& out,
+                         int seq_len, int vocab_size, int dim) {
+    if (!is_available() || seq_len <= 0 || dim <= 0) return;
+    @autoreleasepool {
+        EncoderScope scope;
+        [scope.enc setComputePipelineState:state().pso_q4_embed];
+        id<MTLBuffer> bp = nil, bs = nil, bi = nil, bo = nil;
+        NSUInteger op = 0, os = 0, oi = 0, oo = 0;
+        resolve_mtl(packed, bp, op); resolve_mtl(scales, bs, os);
+        resolve_mtl(ids_i32, bi, oi); resolve_mtl(out, bo, oo);
+        [scope.enc setBuffer:bp offset:op atIndex:0];
+        [scope.enc setBuffer:bs offset:os atIndex:1];
+        [scope.enc setBuffer:bi offset:oi atIndex:2];
+        [scope.enc setBuffer:bo offset:oo atIndex:3];
+        [scope.enc setBytes:&seq_len length:sizeof(seq_len) atIndex:4];
+        [scope.enc setBytes:&vocab_size length:sizeof(vocab_size) atIndex:5];
+        [scope.enc setBytes:&dim length:sizeof(dim) atIndex:6];
+        [scope.enc dispatchThreads:MTLSizeMake(dim, seq_len, 1) threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+    }
+}
+
+void deltanet_conv1d_silu_f32(const orvx_buffer_t& x, const orvx_buffer_t& w,
+                              const orvx_buffer_t& pre_out, const orvx_buffer_t& out,
+                              int seq_len, int channels, int kernel_size) {
+    if (!is_available() || seq_len <= 0 || channels <= 0) return;
+    @autoreleasepool {
+        EncoderScope scope;
+        [scope.enc setComputePipelineState:state().pso_dn_conv];
+        id<MTLBuffer> bx = nil, bw = nil, bpre = nil, bo = nil;
+        NSUInteger ox = 0, ow = 0, opre = 0, oo = 0;
+        resolve_mtl(x, bx, ox); resolve_mtl(w, bw, ow);
+        resolve_mtl(pre_out, bpre, opre); resolve_mtl(out, bo, oo);
+        [scope.enc setBuffer:bx offset:ox atIndex:0];
+        [scope.enc setBuffer:bw offset:ow atIndex:1];
+        [scope.enc setBuffer:bpre offset:opre atIndex:2];
+        [scope.enc setBuffer:bo offset:oo atIndex:3];
+        [scope.enc setBytes:&seq_len length:sizeof(seq_len) atIndex:4];
+        [scope.enc setBytes:&channels length:sizeof(channels) atIndex:5];
+        [scope.enc setBytes:&kernel_size length:sizeof(kernel_size) atIndex:6];
+        [scope.enc dispatchThreads:MTLSizeMake(channels, seq_len, 1) threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+    }
+}
+
+void deltanet_conv1d_silu_backward_f32(const orvx_buffer_t& pre, const orvx_buffer_t& w,
+                                       const orvx_buffer_t& dy, const orvx_buffer_t& dx,
+                                       int seq_len, int channels, int kernel_size) {
+    if (!is_available() || seq_len <= 0 || channels <= 0) return;
+    @autoreleasepool {
+        EncoderScope scope;
+        [scope.enc setComputePipelineState:state().pso_dn_conv_bwd];
+        id<MTLBuffer> bpre = nil, bw = nil, bdy = nil, bdx = nil;
+        NSUInteger opre = 0, ow = 0, ody = 0, odx = 0;
+        resolve_mtl(pre, bpre, opre); resolve_mtl(w, bw, ow);
+        resolve_mtl(dy, bdy, ody); resolve_mtl(dx, bdx, odx);
+        [scope.enc setBuffer:bpre offset:opre atIndex:0];
+        [scope.enc setBuffer:bw offset:ow atIndex:1];
+        [scope.enc setBuffer:bdy offset:ody atIndex:2];
+        [scope.enc setBuffer:bdx offset:odx atIndex:3];
+        [scope.enc setBytes:&seq_len length:sizeof(seq_len) atIndex:4];
+        [scope.enc setBytes:&channels length:sizeof(channels) atIndex:5];
+        [scope.enc setBytes:&kernel_size length:sizeof(kernel_size) atIndex:6];
+        [scope.enc dispatchThreads:MTLSizeMake(channels, seq_len, 1) threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+    }
+}
+
+void head_rms_norm_partial_rope_f32(const orvx_buffer_t& x, const orvx_buffer_t& w,
+                                    const orvx_buffer_t& out, const orvx_buffer_t& inv_rms_out,
+                                    int seq_len, int num_heads, int head_dim, int rotary_dim,
+                                    float theta, float eps) {
+    if (!is_available() || seq_len <= 0 || num_heads <= 0) return;
+    struct { int S, num_heads, head_dim, rotary_dim; float theta, eps; } p = {
+        seq_len, num_heads, head_dim, rotary_dim, theta, eps
+    };
+    @autoreleasepool {
+        EncoderScope scope;
+        [scope.enc setComputePipelineState:state().pso_head_rms_rope];
+        id<MTLBuffer> bx = nil, bw = nil, bo = nil, binv = nil;
+        NSUInteger ox = 0, ow = 0, oo = 0, oinv = 0;
+        resolve_mtl(x, bx, ox); resolve_mtl(w, bw, ow);
+        resolve_mtl(out, bo, oo); resolve_mtl(inv_rms_out, binv, oinv);
+        [scope.enc setBuffer:bx offset:ox atIndex:0];
+        [scope.enc setBuffer:bw offset:ow atIndex:1];
+        [scope.enc setBuffer:bo offset:oo atIndex:2];
+        [scope.enc setBuffer:binv offset:oinv atIndex:3];
+        [scope.enc setBytes:&p length:sizeof(p) atIndex:4];
+        NSUInteger tg = (head_dim >= 256) ? 256 : 64;
+        [scope.enc dispatchThreadgroups:MTLSizeMake(seq_len, num_heads, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    }
+}
+
+void head_rms_norm_partial_rope_backward_f32(const orvx_buffer_t& x, const orvx_buffer_t& w,
+                                             const orvx_buffer_t& inv_rms, const orvx_buffer_t& dy,
+                                             const orvx_buffer_t& dx,
+                                             int seq_len, int num_heads, int head_dim, int rotary_dim,
+                                             float theta) {
+    if (!is_available() || seq_len <= 0 || num_heads <= 0) return;
+    struct { int S, num_heads, head_dim, rotary_dim; float theta, eps; } p = {
+        seq_len, num_heads, head_dim, rotary_dim, theta, 0.0f
+    };
+    @autoreleasepool {
+        EncoderScope scope;
+        [scope.enc setComputePipelineState:state().pso_head_rms_rope_bwd];
+        id<MTLBuffer> bx = nil, bw = nil, binv = nil, bdy = nil, bdx = nil;
+        NSUInteger ox = 0, ow = 0, oinv = 0, ody = 0, odx = 0;
+        resolve_mtl(x, bx, ox); resolve_mtl(w, bw, ow); resolve_mtl(inv_rms, binv, oinv);
+        resolve_mtl(dy, bdy, ody); resolve_mtl(dx, bdx, odx);
+        [scope.enc setBuffer:bx offset:ox atIndex:0];
+        [scope.enc setBuffer:bw offset:ow atIndex:1];
+        [scope.enc setBuffer:binv offset:oinv atIndex:2];
+        [scope.enc setBuffer:bdy offset:ody atIndex:3];
+        [scope.enc setBuffer:bdx offset:odx atIndex:4];
+        [scope.enc setBytes:&p length:sizeof(p) atIndex:5];
+        NSUInteger tg = (head_dim >= 256) ? 256 : 64;
+        [scope.enc dispatchThreadgroups:MTLSizeMake(seq_len, num_heads, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    }
+}
+
+void gated_deltanet_f32(const orvx_buffer_t& qkv_act, const orvx_buffer_t& z,
+                        const orvx_buffer_t& a, const orvx_buffer_t& b,
+                        const orvx_buffer_t& A_log, const orvx_buffer_t& dt_bias,
+                        const orvx_buffer_t& norm_w, const orvx_buffer_t& raw_out,
+                        const orvx_buffer_t& out, const orvx_buffer_t& state_scratch,
+                        int seq_len, int n_kh, int kd, int n_vh, int vd, float eps) {
+    if (!is_available() || seq_len <= 0 || n_vh <= 0) return;
+    struct { int S, n_kh, kd, n_vh, vd; float eps; int head_offset, flags; } p = {
+        seq_len, n_kh, kd, n_vh, vd, eps, 0, 0
+    };
+    @autoreleasepool {
+        EncoderScope scope;
+        [scope.enc setComputePipelineState:state().pso_dn_fwd];
+        id<MTLBuffer> bq = nil, bz = nil, ba = nil, bb = nil, bal = nil, bdt = nil, bnw = nil, bro = nil, bo = nil, bst = nil;
+        NSUInteger oq = 0, oz = 0, oa = 0, ob = 0, oal = 0, odt = 0, onw = 0, oro = 0, oo = 0, ost = 0;
+        resolve_mtl(qkv_act, bq, oq); resolve_mtl(z, bz, oz); resolve_mtl(a, ba, oa); resolve_mtl(b, bb, ob);
+        resolve_mtl(A_log, bal, oal); resolve_mtl(dt_bias, bdt, odt); resolve_mtl(norm_w, bnw, onw);
+        resolve_mtl(raw_out, bro, oro); resolve_mtl(out, bo, oo); resolve_mtl(state_scratch, bst, ost);
+        [scope.enc setBuffer:bq offset:oq atIndex:0];
+        [scope.enc setBuffer:bz offset:oz atIndex:1];
+        [scope.enc setBuffer:ba offset:oa atIndex:2];
+        [scope.enc setBuffer:bb offset:ob atIndex:3];
+        [scope.enc setBuffer:bal offset:oal atIndex:4];
+        [scope.enc setBuffer:bdt offset:odt atIndex:5];
+        [scope.enc setBuffer:bnw offset:onw atIndex:6];
+        [scope.enc setBuffer:bro offset:oro atIndex:7];
+        [scope.enc setBuffer:bo offset:oo atIndex:8];
+        [scope.enc setBuffer:bst offset:ost atIndex:9];
+        [scope.enc setBytes:&p length:sizeof(p) atIndex:10];
+        NSUInteger tg = 1;
+        int max_d = std::max(kd, vd);
+        while (tg < static_cast<NSUInteger>(max_d) && tg < 256) tg <<= 1;
+        if (tg < 32) tg = 32;
+        [scope.enc dispatchThreadgroups:MTLSizeMake(n_vh, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    }
+}
+
+void gated_deltanet_backward_f32(const orvx_buffer_t& qkv_act, const orvx_buffer_t& z,
+                                 const orvx_buffer_t& a, const orvx_buffer_t& b,
+                                 const orvx_buffer_t& A_log, const orvx_buffer_t& dt_bias,
+                                 const orvx_buffer_t& norm_w, const orvx_buffer_t& raw_out,
+                                 const orvx_buffer_t& dy,
+                                 const orvx_buffer_t* dqkv, const orvx_buffer_t* dz,
+                                 const orvx_buffer_t* da, const orvx_buffer_t* db,
+                                 int seq_len, int n_kh, int kd, int n_vh, int vd, float eps) {
+    if (!is_available() || seq_len <= 0 || n_vh <= 0) return;
+    int flags = (dqkv ? 1 : 0) | (dz ? 2 : 0) | (da ? 4 : 0) | (db ? 8 : 0);
+    if (flags == 0) return;
+
+    size_t per_head_hist = static_cast<size_t>(seq_len) * static_cast<size_t>(kd) * static_cast<size_t>(vd) * sizeof(float);
+    int chunk_heads = static_cast<int>(std::max<size_t>(1, (64ULL * 1024ULL * 1024ULL) / std::max<size_t>(1, per_head_hist)));
+    chunk_heads = std::min(chunk_heads, n_vh);
+
+    auto cp = scratch_arena().save();
+    orvx_buffer_t states_hist = scratch_arena().allocate(static_cast<size_t>(chunk_heads) * per_head_hist);
+    orvx_buffer_t dS_buf = scratch_arena().allocate(static_cast<size_t>(chunk_heads) * static_cast<size_t>(kd) * static_cast<size_t>(vd) * sizeof(float));
+    orvx_buffer_t dq_vh = scratch_arena().allocate(static_cast<size_t>(seq_len) * static_cast<size_t>(n_vh) * static_cast<size_t>(kd) * sizeof(float));
+    orvx_buffer_t dk_vh = scratch_arena().allocate(static_cast<size_t>(seq_len) * static_cast<size_t>(n_vh) * static_cast<size_t>(kd) * sizeof(float));
+
+    @autoreleasepool {
+        id<MTLBuffer> bq = nil, bz = nil, ba = nil, bb = nil, bal = nil, bdt = nil, bnw = nil, bro = nil, bdy = nil;
+        id<MTLBuffer> bsh = nil, bds = nil, bdqv = nil, bdkv = nil, bdqkv = nil, bdz = nil, bda = nil, bdb = nil;
+        NSUInteger oq = 0, oz = 0, oa = 0, ob = 0, oal = 0, odt = 0, onw = 0, oro = 0, ody = 0;
+        NSUInteger osh = 0, ods = 0, odqv = 0, odkv = 0, odqkv = 0, odz = 0, oda = 0, odb = 0;
+        resolve_mtl(qkv_act, bq, oq); resolve_mtl(z, bz, oz); resolve_mtl(a, ba, oa); resolve_mtl(b, bb, ob);
+        resolve_mtl(A_log, bal, oal); resolve_mtl(dt_bias, bdt, odt); resolve_mtl(norm_w, bnw, onw);
+        resolve_mtl(raw_out, bro, oro); resolve_mtl(dy, bdy, ody);
+        resolve_mtl(states_hist, bsh, osh); resolve_mtl(dS_buf, bds, ods);
+        resolve_mtl(dq_vh, bdqv, odqv); resolve_mtl(dk_vh, bdkv, odkv);
+        if (dqkv) resolve_mtl(*dqkv, bdqkv, odqkv); else { bdqkv = bq; odqkv = oq; }
+        if (dz) resolve_mtl(*dz, bdz, odz); else { bdz = bz; odz = oz; }
+        if (da) resolve_mtl(*da, bda, oda); else { bda = ba; oda = oa; }
+        if (db) resolve_mtl(*db, bdb, odb); else { bdb = bb; odb = ob; }
+
+        NSUInteger tg = 1;
+        int max_d = std::max(kd, vd);
+        while (tg < static_cast<NSUInteger>(max_d) && tg < 256) tg <<= 1;
+        if (tg < 32) tg = 32;
+
+        for (int hoff = 0; hoff < n_vh; hoff += chunk_heads) {
+            int cur_h = std::min(chunk_heads, n_vh - hoff);
+            struct { int S, n_kh, kd, n_vh, vd; float eps; int head_offset, flags; } p = {
+                seq_len, n_kh, kd, n_vh, vd, eps, hoff, flags
+            };
+            EncoderScope scope;
+            [scope.enc setComputePipelineState:state().pso_dn_bwd];
+            [scope.enc setBuffer:bq offset:oq atIndex:0];
+            [scope.enc setBuffer:bz offset:oz atIndex:1];
+            [scope.enc setBuffer:ba offset:oa atIndex:2];
+            [scope.enc setBuffer:bb offset:ob atIndex:3];
+            [scope.enc setBuffer:bal offset:oal atIndex:4];
+            [scope.enc setBuffer:bdt offset:odt atIndex:5];
+            [scope.enc setBuffer:bnw offset:onw atIndex:6];
+            [scope.enc setBuffer:bro offset:oro atIndex:7];
+            [scope.enc setBuffer:bdy offset:ody atIndex:8];
+            [scope.enc setBuffer:bsh offset:osh atIndex:9];
+            [scope.enc setBuffer:bds offset:ods atIndex:10];
+            [scope.enc setBuffer:bdqv offset:odqv atIndex:11];
+            [scope.enc setBuffer:bdkv offset:odkv atIndex:12];
+            [scope.enc setBuffer:bdqkv offset:odqkv atIndex:13];
+            [scope.enc setBuffer:bdz offset:odz atIndex:14];
+            [scope.enc setBuffer:bda offset:oda atIndex:15];
+            [scope.enc setBuffer:bdb offset:odb atIndex:16];
+            [scope.enc setBytes:&p length:sizeof(p) atIndex:17];
+            [scope.enc dispatchThreadgroups:MTLSizeMake(cur_h, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        }
+        if (dqkv) {
+            struct { int S, n_kh, kd, n_vh, vd; float eps; int head_offset, flags; } p = {
+                seq_len, n_kh, kd, n_vh, vd, eps, 0, flags
+            };
+            EncoderScope scope;
+            [scope.enc setComputePipelineState:state().pso_dn_reduce_qk];
+            [scope.enc setBuffer:bdqv offset:odqv atIndex:0];
+            [scope.enc setBuffer:bdkv offset:odkv atIndex:1];
+            [scope.enc setBuffer:bdqkv offset:odqkv atIndex:2];
+            [scope.enc setBytes:&p length:sizeof(p) atIndex:3];
+            [scope.enc dispatchThreads:MTLSizeMake(n_kh * kd, seq_len, 1) threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+        }
+    }
+    if (!state().graph_active) scratch_arena().restore(cp);
 }
 
 }

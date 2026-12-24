@@ -18,6 +18,7 @@ public:
     ProcessGroup& operator=(const ProcessGroup&) = delete;
 
     bool init(int rank, int world_size, const std::string& host, int base_port);
+    bool init_multinode(int rank, int world_size, const std::string& next_host, int my_port, int next_port);
     void shutdown();
 
     int rank() const { return rank_; }

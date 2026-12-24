@@ -14,9 +14,12 @@ tags:
   - llm-training
 ---
 
-# Orvex v0.1.2
+# Orvex v0.1.7
 
-Orvex is a zero-copy C++20/C11 tensor compiler, multi-backend GPU execution runtime, and causal Transformer training engine designed as a lightweight, vendor-agnostic alternative to PyTorch, Triton, and proprietary CUDA stacks.
+Orvex (`orvex-ai` on PyPI) is a GPU-first, zero-copy C++20/C11 tensor compiler, multi-backend GPU execution runtime, and causal Transformer / Hybrid Gated DeltaNet training engine.
+
+- **PyPI**: `pip install orvex-ai`
+- **Scientific Paper (Zenodo DOI)**: https://doi.org/10.5281/zenodo.25460680
 
 ## Architecture
 
@@ -29,8 +32,9 @@ Orvex is a zero-copy C++20/C11 tensor compiler, multi-backend GPU execution runt
 - **Native Zero-Cast FP16 + Fused GateUp/Split-SwiGLU + GPU RoPE**: Eliminates per-matmul FP32/FP16 casts and mid-layer CPU round-trips, delivering **2,170 tok/s** (2.02x faster than PyTorch MPS) at **0.63 GB RAM**.
 - **SIMD-Cooperative INT4 Group-64 GEMM**: In-register dequantization (`4.25 bits/weight`) enabling 4B-parameter QLoRA and RL training in ~2.2 GB unified memory.
 - **Native Hugging Face Pretrained Loader (`include/orvex/hf_loader.hpp`, `src/hf_loader.cpp`)**: Loads `config.json`, BPE `tokenizer.json` (with greedy merge encoding/decoding), and single or sharded `.safetensors` (`F32`/`F16`/`BF16`) plus `GGUF` v2/v3 inspection.
-- **Distributed TCP Ring-AllReduce (`include/orvex/distributed.hpp`, `src/distributed.cpp`)**: Bandwidth-optimal multi-process / multi-node gradient synchronization (`all_reduce_avg`, `broadcast`, `barrier`, `sync_gradients`) with zero external MPI/NCCL build dependencies.
-- **Multimodal Differentiable Operators (`include/orvex/vision.hpp`, `src/vision.cpp`)**: Full forward & backward autograd for `conv2d` (`im2col` + BLAS/AMX), `conv1d` (Audio/SSM), `layer_norm`, `group_norm` (Diffusion/UNet), `gelu`, `relu`, and `avg_pool2d`.
+- **Native Qwen3.5-4B Hybrid Gated DeltaNet + INT4 QLoRA (`include/orvex/qwen35.hpp`, `src/qwen35.cpp`)**: Full Metal GPU forward and complete backward (`dQ/dK/dV/dZ/da/db`) for 24 Gated DeltaNet linear-attention layers + 8 Full Attention layers with assistant-only SFT masking and real group-rollout GRPO.
+- **Distributed TCP Ring-AllReduce, FSDP ZeRO-3 & Tensor Parallelism (`include/orvex/distributed.hpp`, `src/distributed.cpp`)**: Multi-process and multi-node (`init_multinode`) gradient synchronization (`all_reduce_avg`, `all_gather`, `reduce_scatter_avg`, `broadcast`, `barrier`) with zero external MPI/NCCL build dependencies.
+- **GPU-Backed Multimodal Operators (`include/orvex/vision.hpp`, `src/vision.cpp`)**: Metal GPU forward & backward autograd for `conv2d`, `layer_norm`, `gelu`, `relu`, plus CPU fallback for `conv1d`, `group_norm`, and `avg_pool2d`.
 
 ## Verified Benchmarks (Apple M4, 16 GB Unified Memory)
 

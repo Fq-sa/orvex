@@ -164,9 +164,10 @@ int main(int argc, char** argv) {
     std::cout << "  Injected QLoRA (rank=" << rank << ", alpha=" << rank << ", " << params.size()
               << " tensors, " << (lparams / 1e6) << "M trainable params, base INT4 frozen)\n";
 
+    FusedAdamW opt(params, lr_cp, 0.9f, 0.999f, 1e-8f, 0.01f);
+
     if (cp_steps > 0 && !cp_train.empty()) {
         std::cout << "\n--- STAGE 1: CONTINUED PRETRAINING (CP + 20% Anti-Forgetting Replay) ---\n";
-        FusedAdamW opt(params, lr_cp, 0.9f, 0.999f, 1e-8f, 0.01f);
         auto ts = Clock::now();
         size_t toks = 0;
         for (int s = 1; s <= cp_steps; ++s) {
@@ -203,26 +204,48 @@ int main(int argc, char** argv) {
     }
 
     if (sft_steps > 0 && !sft_train.empty()) {
-        std::cout << "\n--- STAGE 2: SUPERVISED FINE-TUNING (SFT CIDAR Arabic + Replay) ---\n";
-        FusedAdamW opt(params, lr_sft, 0.9f, 0.999f, 1e-8f, 0.01f);
+        std::cout << "\n--- STAGE 2: SUPERVISED FINE-TUNING (SFT CIDAR Arabic + Replay, Assistant-Only Masking) ---\n";
         auto ts = Clock::now();
         size_t toks = 0;
         for (int s = 1; s <= sft_steps; ++s) {
             const auto& samp = sft_train[static_cast<size_t>((s - 1) % sft_train.size())];
             std::vector<int32_t> inp(samp.ids.begin(), samp.ids.end() - 1);
             std::vector<int32_t> tgt(samp.ids.begin() + 1, samp.ids.end());
+            int S_len = static_cast<int>(inp.size());
+            int V = lm.config.vocab_size;
+            int start = std::max(0, std::min(S_len - 1, samp.mask_prefix));
             float warm = std::min(1.0f, static_cast<float>(s) / 4.0f);
             float cos_d = 0.2f + 0.8f * 0.5f * (1.0f + std::cos(3.14159265f * s / sft_steps));
             opt.set_lr(lr_sft * warm * cos_d);
             auto cp = scratch_arena().save();
             opt.zero_grad();
-            float lv = 0.0f;
             Tensor logits = lm.forward_logits(inp);
-            cross_entropy(logits, tgt, &lv).backward();
+            logits.impl()->ensure_grad();
+            std::memset(logits.grad(), 0, logits.numel() * sizeof(float));
+            int valid_rows = std::max(1, S_len - start);
+            double tot_l = 0.0;
+            for (int r = start; r < S_len; ++r) {
+                const float* row = logits.data() + static_cast<size_t>(r) * V;
+                float* drow = logits.grad() + static_cast<size_t>(r) * V;
+                float mx = row[0];
+                for (int v = 1; v < V; ++v) if (row[v] > mx) mx = row[v];
+                double sum_e = 0.0;
+                for (int v = 0; v < V; ++v) sum_e += std::exp(static_cast<double>(row[v] - mx));
+                int t = std::max(0, std::min(V - 1, tgt[static_cast<size_t>(r)]));
+                tot_l += (static_cast<double>(mx) + std::log(sum_e)) - static_cast<double>(row[t]);
+                double inv_s = 1.0 / sum_e;
+                float inv_r = 1.0f / static_cast<float>(valid_rows);
+                for (int v = 0; v < V; ++v) {
+                    float pr = static_cast<float>(std::exp(static_cast<double>(row[v] - mx)) * inv_s);
+                    drow[v] = (pr - (v == t ? 1.0f : 0.0f)) * inv_r;
+                }
+            }
+            float lv = static_cast<float>(tot_l / static_cast<double>(valid_rows));
+            logits.backward();
             float gn = clip_grad_norm(params, 1.0f);
             opt.step();
             scratch_arena().restore(cp);
-            toks += inp.size();
+            toks += static_cast<size_t>(valid_rows);
             if (s == 1 || s == sft_steps || s % 5 == 0) {
                 double el = std::chrono::duration<double>(Clock::now() - ts).count();
                 std::cout << "  [SFT Step " << std::setw(2) << s << "/" << sft_steps << "]"
@@ -241,7 +264,7 @@ int main(int argc, char** argv) {
     }
 
     if (rl_steps > 0 && !rl_prompts.empty()) {
-        std::cout << "\n--- STAGE 3: REINFORCEMENT LEARNING (GRPO + Schulman KL Anti-Forgetting) ---\n";
+        std::cout << "\n--- STAGE 3: REINFORCEMENT LEARNING (Real Group-Rollout GRPO + Schulman KL) ---\n";
         std::vector<std::vector<float>> frozen_ref_logits;
         frozen_ref_logits.reserve(std::min<size_t>(rl_steps, rl_prompts.size()));
         {
@@ -255,7 +278,12 @@ int main(int argc, char** argv) {
                 scratch_arena().restore(cp);
             }
         }
-        FusedAdamW opt(params, lr_rl, 0.9f, 0.999f, 1e-8f, 0.01f);
+        opt.set_lr(lr_rl);
+        std::mt19937 rng(42);
+        constexpr int G = 4;
+        constexpr int kInnerEpochs = 2;
+        const int V = lm.config.vocab_size;
+
         for (int s = 1; s <= rl_steps; ++s) {
             size_t idx = static_cast<size_t>((s - 1) % frozen_ref_logits.size());
             const auto& samp = rl_prompts[idx];
@@ -263,38 +291,79 @@ int main(int argc, char** argv) {
             std::vector<int32_t> tgt(samp.ids.begin() + 1, samp.ids.end());
             int S = static_cast<int>(inp.size());
 
-            std::vector<int32_t> neg_act(static_cast<size_t>(S));
-            for (int t = 0; t < S; ++t) {
-                const float* row = frozen_ref_logits[idx].data() + static_cast<size_t>(t) * lm.config.vocab_size;
-                int best1 = 0, best2 = 1;
-                for (int v = 0; v < lm.config.vocab_size; ++v) {
-                    if (row[v] > row[best1]) { best2 = best1; best1 = v; }
-                    else if (v != best1 && row[v] > row[best2]) { best2 = v; }
+            std::vector<std::vector<int32_t>> group_acts(G, std::vector<int32_t>(S));
+            std::vector<std::vector<float>> group_old_lp(G);
+            std::vector<std::vector<float>> group_ref_lp(G);
+            std::vector<float> group_rewards(G, 0.0f);
+
+            {
+                NoGradGuard ng;
+                auto cp = scratch_arena().save();
+                Tensor base_log = lm.forward_logits(inp);
+                for (int g = 0; g < G; ++g) {
+                    int correct = 0;
+                    for (int t = 0; t < S; ++t) {
+                        const float* row = base_log.data() + static_cast<size_t>(t) * V;
+                        std::vector<std::pair<float, int32_t>> top;
+                        top.reserve(32);
+                        for (int v = 0; v < V; ++v) {
+                            if (top.size() < 32) {
+                                top.push_back({row[v], v});
+                                if (top.size() == 32) std::make_heap(top.begin(), top.end(), std::greater<>());
+                            } else if (row[v] > top.front().first) {
+                                std::pop_heap(top.begin(), top.end(), std::greater<>());
+                                top.back() = {row[v], v};
+                                std::push_heap(top.begin(), top.end(), std::greater<>());
+                            }
+                        }
+                        float mx = top[0].first;
+                        for (auto& kv : top) if (kv.first > mx) mx = kv.first;
+                        std::vector<double> probs(top.size());
+                        for (size_t k = 0; k < top.size(); ++k) probs[k] = std::exp(static_cast<double>(top[k].first - mx));
+                        std::discrete_distribution<size_t> dist(probs.begin(), probs.end());
+                        int32_t act = top[dist(rng)].second;
+                        group_acts[g][static_cast<size_t>(t)] = act;
+                        if (act == tgt[static_cast<size_t>(t)]) ++correct;
+                    }
+                    group_rewards[g] = static_cast<float>(correct) / static_cast<float>(std::max(1, S));
+                    group_old_lp[g] = gather_lp(base_log.data(), group_acts[g], S, V);
+                    group_ref_lp[g] = gather_lp(frozen_ref_logits[idx].data(), group_acts[g], S, V);
                 }
-                neg_act[static_cast<size_t>(t)] = (best1 == tgt[static_cast<size_t>(t)]) ? best2 : best1;
+                scratch_arena().restore(cp);
             }
 
-            auto cp = scratch_arena().save();
-            opt.zero_grad();
-            Tensor pol = lm.forward_logits(inp);
-            auto old_pos = gather_lp(pol.data(), tgt, S, lm.config.vocab_size);
-            auto ref_pos = gather_lp(frozen_ref_logits[idx].data(), tgt, S, lm.config.vocab_size);
-            auto old_neg = gather_lp(pol.data(), neg_act, S, lm.config.vocab_size);
-            auto ref_neg = gather_lp(frozen_ref_logits[idx].data(), neg_act, S, lm.config.vocab_size);
+            float mean_r = 0.0f;
+            for (float r : group_rewards) mean_r += r;
+            mean_r /= static_cast<float>(G);
+            float var_r = 0.0f;
+            for (float r : group_rewards) var_r += (r - mean_r) * (r - mean_r);
+            float std_r = std::sqrt(var_r / static_cast<float>(G)) + 1e-6f;
 
-            std::vector<float> adv_pos(static_cast<size_t>(S), 0.7f);
-            std::vector<float> adv_neg(static_cast<size_t>(S), -0.7f);
-            float gl1 = 0.0f, kl1 = 0.0f, gl2 = 0.0f, kl2 = 0.0f;
-            grpo_loss(pol, old_pos, ref_pos, tgt, adv_pos, 0.2f, kl_coef, &gl1, &kl1).backward();
-            grpo_loss(pol, old_neg, ref_neg, neg_act, adv_neg, 0.2f, kl_coef, &gl2, &kl2).backward();
-            float gn = clip_grad_norm(params, 0.5f);
-            opt.step();
-            scratch_arena().restore(cp);
+            float step_loss = 0.0f, step_kl = 0.0f, gn = 0.0f;
+            for (int ep = 0; ep < kInnerEpochs; ++ep) {
+                auto cp = scratch_arena().save();
+                opt.zero_grad();
+                step_loss = 0.0f;
+                step_kl = 0.0f;
+                for (int g = 0; g < G; ++g) {
+                    float adv_val = (group_rewards[g] - mean_r) / std_r;
+                    std::vector<float> adv(static_cast<size_t>(S), adv_val / static_cast<float>(G));
+                    Tensor pol = lm.forward_logits(inp);
+                    float gl = 0.0f, gkl = 0.0f;
+                    grpo_loss(pol, group_old_lp[g], group_ref_lp[g], group_acts[g], adv, 0.2f, kl_coef, &gl, &gkl).backward();
+                    step_loss += gl / static_cast<float>(G);
+                    step_kl += gkl / static_cast<float>(G);
+                }
+                gn = clip_grad_norm(params, 0.5f);
+                opt.step();
+                scratch_arena().restore(cp);
+            }
 
             if (s == 1 || s == rl_steps || s % 5 == 0) {
                 std::cout << "  [GRPO Step " << std::setw(2) << s << "/" << rl_steps << "]"
-                          << " grpo_loss=" << std::setprecision(4) << 0.5f * (gl1 + gl2)
-                          << " | kl=" << 0.5f * (kl1 + kl2)
+                          << " reward=" << std::setprecision(4) << mean_r
+                          << " | grpo_loss=" << step_loss
+                          << " | kl=" << step_kl
                           << " | gnorm=" << std::setprecision(2) << gn
                           << " | RSS=" << std::setprecision(1) << peak_rss_mb() << " MB\n";
             }

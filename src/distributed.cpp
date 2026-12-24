@@ -64,16 +64,19 @@ static int connect_retry(const std::string& host, int port, int max_retries = 10
 }
 
 bool ProcessGroup::init(int rank, int world_size, const std::string& host, int base_port) {
+    int my_port = base_port + rank;
+    int next_rank = (rank + 1) % std::max(1, world_size);
+    int next_port = base_port + next_rank;
+    return init_multinode(rank, world_size, host, my_port, next_port);
+}
+
+bool ProcessGroup::init_multinode(int rank, int world_size, const std::string& next_host, int my_port, int next_port) {
     rank_ = rank;
     world_size_ = world_size;
     if (world_size <= 1) {
         initialized_ = true;
         return true;
     }
-
-    int my_port = base_port + rank;
-    int next_rank = (rank + 1) % world_size;
-    int next_port = base_port + next_rank;
 
     int listen_fd = create_listener(my_port);
     if (listen_fd < 0) return false;
@@ -89,7 +92,7 @@ bool ProcessGroup::init(int rank, int world_size, const std::string& host, int b
         }
     });
 
-    send_fd_ = connect_retry(host, next_port);
+    send_fd_ = connect_retry(next_host, next_port);
     accept_th.join();
     ::close(listen_fd);
     recv_fd_ = accepted_fd;

@@ -14,7 +14,7 @@ extern "C" __global__ void orvex_gpu_gemm_f32(
     const float* __restrict__ A,
     const float* __restrict__ B,
     float* __restrict__ C,
-    int M, int N, int K)
+    int M, int N, int K, int transA, int transB, float beta)
 {
     __shared__ float As[16][16];
     __shared__ float Bs[16][16];
@@ -24,13 +24,20 @@ extern "C" __global__ void orvex_gpu_gemm_f32(
     for (int t = 0; t < (K + 15) / 16; ++t) {
         int ac = t * 16 + threadIdx.x;
         int br = t * 16 + threadIdx.y;
-        As[threadIdx.y][threadIdx.x] = (row < M && ac < K) ? A[row * K + ac] : 0.0f;
-        Bs[threadIdx.y][threadIdx.x] = (br < K && col < N) ? B[br * N + col] : 0.0f;
+        float av = 0.0f;
+        if (row < M && ac < K) av = transA ? A[ac * M + row] : A[row * K + ac];
+        float bv = 0.0f;
+        if (br < K && col < N) bv = transB ? B[col * K + br] : B[br * N + col];
+        As[threadIdx.y][threadIdx.x] = av;
+        Bs[threadIdx.y][threadIdx.x] = bv;
         __syncthreads();
         for (int k = 0; k < 16; ++k) acc += As[threadIdx.y][k] * Bs[k][threadIdx.x];
         __syncthreads();
     }
-    if (row < M && col < N) C[row * N + col] = acc;
+    if (row < M && col < N) {
+        int idx = row * N + col;
+        C[idx] = (beta == 0.0f) ? acc : (beta * C[idx] + acc);
+    }
 }
 
 extern "C" __global__ void orvex_gpu_swiglu_f32(
@@ -43,6 +50,96 @@ extern "C" __global__ void orvex_gpu_swiglu_f32(
     if (i >= N) return;
     float g = gate[i];
     out[i] = (g / (1.0f + expf(-g))) * up[i];
+}
+
+extern "C" __global__ void orvex_gpu_swiglu_bwd_f32(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    const float* __restrict__ dy,
+    float* __restrict__ dgate,
+    float* __restrict__ dup,
+    unsigned int N)
+{
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    float g = gate[i];
+    float sig = 1.0f / (1.0f + expf(-g));
+    float silu = g * sig;
+    float dsilu = sig * (1.0f + g * (1.0f - sig));
+    dup[i] += dy[i] * silu;
+    dgate[i] += dy[i] * up[i] * dsilu;
+}
+
+extern "C" __global__ void orvex_gpu_gelu_f32(
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    unsigned int N)
+{
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    float v = x[i];
+    out[i] = 0.5f * v * (1.0f + tanhf(0.7978845608f * (v + 0.044715f * v * v * v)));
+}
+
+extern "C" __global__ void orvex_gpu_layer_norm_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ g,
+    const float* __restrict__ b,
+    float* __restrict__ out,
+    int rows, int cols, float eps)
+{
+    int r = blockIdx.x;
+    if (r >= rows) return;
+    const float* xr = x + r * cols;
+    float* yr = out + r * cols;
+    __shared__ float sh[256];
+    float s = 0.0f;
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) s += xr[c];
+    sh[threadIdx.x] = s;
+    __syncthreads();
+    for (int st = blockDim.x >> 1; st > 0; st >>= 1) {
+        if (threadIdx.x < st) sh[threadIdx.x] += sh[threadIdx.x + st];
+        __syncthreads();
+    }
+    float mean = sh[0] / (float)cols;
+    float v = 0.0f;
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) { float d = xr[c] - mean; v += d * d; }
+    sh[threadIdx.x] = v;
+    __syncthreads();
+    for (int st = blockDim.x >> 1; st > 0; st >>= 1) {
+        if (threadIdx.x < st) sh[threadIdx.x] += sh[threadIdx.x + st];
+        __syncthreads();
+    }
+    float inv = rsqrtf(sh[0] / (float)cols + eps);
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) yr[c] = (xr[c] - mean) * inv * g[c] + b[c];
+}
+
+extern "C" __global__ void orvex_gpu_rope_f32(
+    float* __restrict__ x,
+    int seq_len, int num_heads, int head_dim, float theta, int backward)
+{
+    int half = head_dim >> 1;
+    int total = seq_len * num_heads * half;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int i = idx % half;
+    int tmp = idx / half;
+    int h = tmp % num_heads;
+    int pos = tmp / num_heads;
+    int off = (pos * num_heads + h) * head_dim;
+    float freq = powf(theta, -2.0f * (float)i / (float)head_dim);
+    float ang = (float)pos * freq;
+    float cs = cosf(ang);
+    float sn = sinf(ang);
+    float x0 = x[off + i];
+    float x1 = x[off + i + half];
+    if (backward) {
+        x[off + i] = x0 * cs + x1 * sn;
+        x[off + i + half] = -x0 * sn + x1 * cs;
+    } else {
+        x[off + i] = x0 * cs - x1 * sn;
+        x[off + i + half] = x0 * sn + x1 * cs;
+    }
 }
 
 extern "C" __global__ void orvex_gpu_rms_norm_f32(
@@ -103,22 +200,39 @@ extern "C" __global__ void orvex_gpu_cross_entropy_f32(
     const int* __restrict__ targets,
     float* __restrict__ losses,
     float* __restrict__ dlogits,
-    int rows, int vocab)
+    int rows, int vocab, int compute_grad)
 {
     int r = blockIdx.x;
     if (r >= rows) return;
     const float* x = logits + r * vocab;
     int t = targets[r];
-    float mx = -1e30f;
-    for (int v = 0; v < vocab; ++v) mx = fmaxf(mx, x[v]);
-    float sm = 0.0f;
-    for (int v = 0; v < vocab; ++v) sm += expf(x[v] - mx);
+    __shared__ float sh[256];
+    float lmx = -1e30f;
+    for (int v = threadIdx.x; v < vocab; v += blockDim.x) lmx = fmaxf(lmx, x[v]);
+    sh[threadIdx.x] = lmx;
+    __syncthreads();
+    for (int st = blockDim.x >> 1; st > 0; st >>= 1) {
+        if (threadIdx.x < st) sh[threadIdx.x] = fmaxf(sh[threadIdx.x], sh[threadIdx.x + st]);
+        __syncthreads();
+    }
+    float mx = sh[0];
+    float lsm = 0.0f;
+    for (int v = threadIdx.x; v < vocab; v += blockDim.x) lsm += expf(x[v] - mx);
+    sh[threadIdx.x] = lsm;
+    __syncthreads();
+    for (int st = blockDim.x >> 1; st > 0; st >>= 1) {
+        if (threadIdx.x < st) sh[threadIdx.x] += sh[threadIdx.x + st];
+        __syncthreads();
+    }
+    float sm = sh[0];
     if (threadIdx.x == 0) losses[r] = (mx + logf(sm)) - x[t];
-    float inv_s = 1.0f / sm;
-    float inv_r = 1.0f / (float)rows;
-    for (int v = threadIdx.x; v < vocab; v += blockDim.x) {
-        float p = expf(x[v] - mx) * inv_s;
-        dlogits[r * vocab + v] += (p - (v == t ? 1.0f : 0.0f)) * inv_r;
+    if (compute_grad && dlogits != nullptr) {
+        float inv_s = 1.0f / sm;
+        float inv_r = 1.0f / (float)rows;
+        for (int v = threadIdx.x; v < vocab; v += blockDim.x) {
+            float p = expf(x[v] - mx) * inv_s;
+            dlogits[r * vocab + v] += (p - (v == t ? 1.0f : 0.0f)) * inv_r;
+        }
     }
 }
 
@@ -160,6 +274,10 @@ struct CudaRuntime {
     CUmodule builtin_mod = nullptr;
     CUfunction fn_gemm = nullptr;
     CUfunction fn_swiglu = nullptr;
+    CUfunction fn_swiglu_bwd = nullptr;
+    CUfunction fn_gelu = nullptr;
+    CUfunction fn_layer_norm = nullptr;
+    CUfunction fn_rope = nullptr;
     CUfunction fn_rms = nullptr;
     CUfunction fn_attn = nullptr;
     CUfunction fn_ce = nullptr;
@@ -252,6 +370,10 @@ bool initialize() {
         if (compile_ptx_module(kBuiltinGpuKernels, r.builtin_mod)) {
             r.cuModuleGetFunction(&r.fn_gemm, r.builtin_mod, "orvex_gpu_gemm_f32");
             r.cuModuleGetFunction(&r.fn_swiglu, r.builtin_mod, "orvex_gpu_swiglu_f32");
+            r.cuModuleGetFunction(&r.fn_swiglu_bwd, r.builtin_mod, "orvex_gpu_swiglu_bwd_f32");
+            r.cuModuleGetFunction(&r.fn_gelu, r.builtin_mod, "orvex_gpu_gelu_f32");
+            r.cuModuleGetFunction(&r.fn_layer_norm, r.builtin_mod, "orvex_gpu_layer_norm_f32");
+            r.cuModuleGetFunction(&r.fn_rope, r.builtin_mod, "orvex_gpu_rope_f32");
             r.cuModuleGetFunction(&r.fn_rms, r.builtin_mod, "orvex_gpu_rms_norm_f32");
             r.cuModuleGetFunction(&r.fn_attn, r.builtin_mod, "orvex_gpu_causal_attn_f32");
             r.cuModuleGetFunction(&r.fn_ce, r.builtin_mod, "orvex_gpu_cross_entropy_f32");
@@ -317,12 +439,14 @@ bool compile_and_launch_jit(const KernelCodegen::GeneratedKernel& kernel,
     return r.cuLaunchKernel(fn, grid, 1, 1, 256, 1, 1, 0, nullptr, args.data(), nullptr) == 0;
 }
 
-bool matmul_f32(void* dA, void* dB, void* dC, int M, int N, int K) {
+bool matmul_f32(void* dA, void* dB, void* dC, int M, int N, int K, bool transA, bool transB, float beta) {
     if (!initialize() || !rt().fn_gemm) return false;
     CUdeviceptr a = reinterpret_cast<CUdeviceptr>(dA);
     CUdeviceptr b = reinterpret_cast<CUdeviceptr>(dB);
     CUdeviceptr c = reinterpret_cast<CUdeviceptr>(dC);
-    void* args[] = {&a, &b, &c, &M, &N, &K};
+    int tA = transA ? 1 : 0;
+    int tB = transB ? 1 : 0;
+    void* args[] = {&a, &b, &c, &M, &N, &K, &tA, &tB, &beta};
     return rt().cuLaunchKernel(rt().fn_gemm, (N + 15) / 16, (M + 15) / 16, 1,
                                16, 16, 1, 0, nullptr, args, nullptr) == 0;
 }
@@ -335,6 +459,40 @@ bool fused_swiglu_f32(void* dGate, void* dUp, void* dOut, uint32_t n) {
     void* args[] = {&g, &u, &o, &n};
     return rt().cuLaunchKernel(rt().fn_swiglu, (n + 255) / 256, 1, 1,
                                256, 1, 1, 0, nullptr, args, nullptr) == 0;
+}
+
+bool fused_swiglu_backward_f32(void* dGate, void* dUp, void* dY, void* dGateOut, void* dUpOut, uint32_t n) {
+    if (!initialize() || !rt().fn_swiglu_bwd) return false;
+    CUdeviceptr g = reinterpret_cast<CUdeviceptr>(dGate), u = reinterpret_cast<CUdeviceptr>(dUp),
+                dy = reinterpret_cast<CUdeviceptr>(dY), dg = reinterpret_cast<CUdeviceptr>(dGateOut),
+                du = reinterpret_cast<CUdeviceptr>(dUpOut);
+    void* args[] = {&g, &u, &dy, &dg, &du, &n};
+    return rt().cuLaunchKernel(rt().fn_swiglu_bwd, (n + 255) / 256, 1, 1,
+                               256, 1, 1, 0, nullptr, args, nullptr) == 0;
+}
+
+bool gelu_f32(void* dX, void* dOut, uint32_t n) {
+    if (!initialize() || !rt().fn_gelu) return false;
+    CUdeviceptr x = reinterpret_cast<CUdeviceptr>(dX), o = reinterpret_cast<CUdeviceptr>(dOut);
+    void* args[] = {&x, &o, &n};
+    return rt().cuLaunchKernel(rt().fn_gelu, (n + 255) / 256, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr) == 0;
+}
+
+bool layer_norm_f32(void* dX, void* dG, void* dB, void* dOut, int rows, int cols, float eps) {
+    if (!initialize() || !rt().fn_layer_norm) return false;
+    CUdeviceptr x = reinterpret_cast<CUdeviceptr>(dX), g = reinterpret_cast<CUdeviceptr>(dG),
+                b = reinterpret_cast<CUdeviceptr>(dB), o = reinterpret_cast<CUdeviceptr>(dOut);
+    void* args[] = {&x, &g, &b, &o, &rows, &cols, &eps};
+    return rt().cuLaunchKernel(rt().fn_layer_norm, rows, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr) == 0;
+}
+
+bool apply_rope_f32(void* dX, int seq_len, int num_heads, int head_dim, float theta, bool backward) {
+    if (!initialize() || !rt().fn_rope) return false;
+    CUdeviceptr x = reinterpret_cast<CUdeviceptr>(dX);
+    int bwd = backward ? 1 : 0;
+    int total = seq_len * num_heads * (head_dim / 2);
+    void* args[] = {&x, &seq_len, &num_heads, &head_dim, &theta, &bwd};
+    return rt().cuLaunchKernel(rt().fn_rope, (total + 255) / 256, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr) == 0;
 }
 
 bool rms_norm_f32(void* dX, void* dW, void* dOut, int rows, int cols, float eps) {
@@ -355,7 +513,8 @@ bool causal_attention_f32(void* dQ, void* dK, void* dV, void* dO, int seq_len, i
 bool cross_entropy_f32(void* dLogits, void* dTargets, void* dLoss, void* dLogitsGrad, int rows, int vocab) {
     if (!initialize() || !rt().fn_ce) return false;
     CUdeviceptr l = reinterpret_cast<CUdeviceptr>(dLogits), t = reinterpret_cast<CUdeviceptr>(dTargets), ls = reinterpret_cast<CUdeviceptr>(dLoss), dg = reinterpret_cast<CUdeviceptr>(dLogitsGrad);
-    void* args[] = {&l, &t, &ls, &dg, &rows, &vocab};
+    int cg = dLogitsGrad ? 1 : 0;
+    void* args[] = {&l, &t, &ls, &dg, &rows, &vocab, &cg};
     return rt().cuLaunchKernel(rt().fn_ce, rows, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr) == 0;
 }
 
@@ -391,6 +550,10 @@ struct HipRuntime {
     hipModule_t builtin_mod = nullptr;
     hipFunction_t fn_gemm = nullptr;
     hipFunction_t fn_swiglu = nullptr;
+    hipFunction_t fn_swiglu_bwd = nullptr;
+    hipFunction_t fn_gelu = nullptr;
+    hipFunction_t fn_layer_norm = nullptr;
+    hipFunction_t fn_rope = nullptr;
     hipFunction_t fn_rms = nullptr;
     hipFunction_t fn_attn = nullptr;
     hipFunction_t fn_ce = nullptr;
@@ -464,9 +627,14 @@ bool initialize() {
         r.hiprtcGetCodeSize = reinterpret_cast<decltype(r.hiprtcGetCodeSize)>(dlsym(r.libhiprtc, "hiprtcGetCodeSize"));
         r.hiprtcGetCode = reinterpret_cast<decltype(r.hiprtcGetCode)>(dlsym(r.libhiprtc, "hiprtcGetCode"));
         r.hiprtcDestroyProgram = reinterpret_cast<decltype(r.hiprtcDestroyProgram)>(dlsym(r.libhiprtc, "hiprtcDestroyProgram"));
-        if (compile_hip_module(kBuiltinGpuKernels, r.builtin_mod)) {
+        std::string hip_src = std::string("#include <hip/hip_runtime.h>\n") + kBuiltinGpuKernels;
+        if (compile_hip_module(hip_src.c_str(), r.builtin_mod)) {
             r.hipModuleGetFunction(&r.fn_gemm, r.builtin_mod, "orvex_gpu_gemm_f32");
             r.hipModuleGetFunction(&r.fn_swiglu, r.builtin_mod, "orvex_gpu_swiglu_f32");
+            r.hipModuleGetFunction(&r.fn_swiglu_bwd, r.builtin_mod, "orvex_gpu_swiglu_bwd_f32");
+            r.hipModuleGetFunction(&r.fn_gelu, r.builtin_mod, "orvex_gpu_gelu_f32");
+            r.hipModuleGetFunction(&r.fn_layer_norm, r.builtin_mod, "orvex_gpu_layer_norm_f32");
+            r.hipModuleGetFunction(&r.fn_rope, r.builtin_mod, "orvex_gpu_rope_f32");
             r.hipModuleGetFunction(&r.fn_rms, r.builtin_mod, "orvex_gpu_rms_norm_f32");
             r.hipModuleGetFunction(&r.fn_attn, r.builtin_mod, "orvex_gpu_causal_attn_f32");
             r.hipModuleGetFunction(&r.fn_ce, r.builtin_mod, "orvex_gpu_cross_entropy_f32");
@@ -528,9 +696,11 @@ bool compile_and_launch_jit(const KernelCodegen::GeneratedKernel& kernel,
                                    256, 1, 1, 0, nullptr, args.data(), nullptr) == 0;
 }
 
-bool matmul_f32(void* dA, void* dB, void* dC, int M, int N, int K) {
+bool matmul_f32(void* dA, void* dB, void* dC, int M, int N, int K, bool transA, bool transB, float beta) {
     if (!initialize() || !hrt().fn_gemm) return false;
-    void* args[] = {&dA, &dB, &dC, &M, &N, &K};
+    int tA = transA ? 1 : 0;
+    int tB = transB ? 1 : 0;
+    void* args[] = {&dA, &dB, &dC, &M, &N, &K, &tA, &tB, &beta};
     return hrt().hipModuleLaunchKernel(hrt().fn_gemm, (N + 15) / 16, (M + 15) / 16, 1,
                                        16, 16, 1, 0, nullptr, args, nullptr) == 0;
 }
@@ -540,6 +710,33 @@ bool fused_swiglu_f32(void* dGate, void* dUp, void* dOut, uint32_t n) {
     void* args[] = {&dGate, &dUp, &dOut, &n};
     return hrt().hipModuleLaunchKernel(hrt().fn_swiglu, (n + 255) / 256, 1, 1,
                                        256, 1, 1, 0, nullptr, args, nullptr) == 0;
+}
+
+bool fused_swiglu_backward_f32(void* dGate, void* dUp, void* dY, void* dGateOut, void* dUpOut, uint32_t n) {
+    if (!initialize() || !hrt().fn_swiglu_bwd) return false;
+    void* args[] = {&dGate, &dUp, &dY, &dGateOut, &dUpOut, &n};
+    return hrt().hipModuleLaunchKernel(hrt().fn_swiglu_bwd, (n + 255) / 256, 1, 1,
+                                       256, 1, 1, 0, nullptr, args, nullptr) == 0;
+}
+
+bool gelu_f32(void* dX, void* dOut, uint32_t n) {
+    if (!initialize() || !hrt().fn_gelu) return false;
+    void* args[] = {&dX, &dOut, &n};
+    return hrt().hipModuleLaunchKernel(hrt().fn_gelu, (n + 255) / 256, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr) == 0;
+}
+
+bool layer_norm_f32(void* dX, void* dG, void* dB, void* dOut, int rows, int cols, float eps) {
+    if (!initialize() || !hrt().fn_layer_norm) return false;
+    void* args[] = {&dX, &dG, &dB, &dOut, &rows, &cols, &eps};
+    return hrt().hipModuleLaunchKernel(hrt().fn_layer_norm, rows, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr) == 0;
+}
+
+bool apply_rope_f32(void* dX, int seq_len, int num_heads, int head_dim, float theta, bool backward) {
+    if (!initialize() || !hrt().fn_rope) return false;
+    int bwd = backward ? 1 : 0;
+    int total = seq_len * num_heads * (head_dim / 2);
+    void* args[] = {&dX, &seq_len, &num_heads, &head_dim, &theta, &bwd};
+    return hrt().hipModuleLaunchKernel(hrt().fn_rope, (total + 255) / 256, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr) == 0;
 }
 
 bool rms_norm_f32(void* dX, void* dW, void* dOut, int rows, int cols, float eps) {
@@ -557,7 +754,8 @@ bool causal_attention_f32(void* dQ, void* dK, void* dV, void* dO, int seq_len, i
 
 bool cross_entropy_f32(void* dLogits, void* dTargets, void* dLoss, void* dLogitsGrad, int rows, int vocab) {
     if (!initialize() || !hrt().fn_ce) return false;
-    void* args[] = {&dLogits, &dTargets, &dLoss, &dLogitsGrad, &rows, &vocab};
+    int cg = dLogitsGrad ? 1 : 0;
+    void* args[] = {&dLogits, &dTargets, &dLoss, &dLogitsGrad, &rows, &vocab, &cg};
     return hrt().hipModuleLaunchKernel(hrt().fn_ce, rows, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr) == 0;
 }
 

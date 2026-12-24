@@ -318,11 +318,9 @@ int main(int argc, char** argv) {
     auto eval_ce = [&](const Tensor& X_in, const std::vector<int32_t>& tgt) {
         NoGradGuard ng;
         auto cp = scratch_arena().save();
-        RooflineRouter::set_policy(ORVX_BACKEND_CPU);
         Tensor logits = forward_logits(X_in, is_ft || is_rl);
         float lv = 0.0f;
-        cpu::cross_entropy_f32(logits.data(), tgt.data(), &lv, nullptr, cfg.seq_len, cfg.vocab);
-        RooflineRouter::set_policy(ORVX_BACKEND_METAL);
+        cross_entropy(logits, tgt, &lv);
         scratch_arena().restore(cp);
         return lv;
     };
@@ -350,10 +348,8 @@ int main(int argc, char** argv) {
         {
             NoGradGuard ng;
             auto cp = scratch_arena().save();
-            RooflineRouter::set_policy(ORVX_BACKEND_CPU);
             Tensor ref_logits = forward_logits(X_train, false);
             std::memcpy(frozen_ref_logits.data(), ref_logits.data(), frozen_ref_logits.size() * sizeof(float));
-            RooflineRouter::set_policy(ORVX_BACKEND_METAL);
             scratch_arena().restore(cp);
         }
 
@@ -363,13 +359,12 @@ int main(int argc, char** argv) {
             else opt_adamw->set_lr(cur_lr);
 
             std::vector<std::vector<int32_t>> group_actions(cfg.group_size, std::vector<int32_t>(cfg.seq_len));
+            std::vector<std::vector<float>> group_old_lp(cfg.group_size);
             std::vector<float> group_rewards(cfg.group_size, 0.0f);
-            std::vector<float> old_lp_base;
 
             {
                 NoGradGuard ng;
                 auto cp = scratch_arena().save();
-                RooflineRouter::set_policy(ORVX_BACKEND_CPU);
                 Tensor base_logits = forward_logits(X_train, true);
                 for (int g = 0; g < cfg.group_size; ++g) {
                     int correct = 0;
@@ -378,20 +373,15 @@ int main(int argc, char** argv) {
                         float mx = row[0];
                         for (int v = 1; v < cfg.vocab; ++v) if (row[v] > mx) mx = row[v];
                         std::vector<double> probs(cfg.vocab);
-                        double z = 0.0;
                         for (int v = 0; v < cfg.vocab; ++v) {
                             probs[v] = std::exp(static_cast<double>(row[v] - mx));
-                            z += probs[v];
                         }
-                        if (g == 0) {
-                            group_actions[g][t] = tgt_train[t];
-                        } else {
-                            std::discrete_distribution<int> dist(probs.begin(), probs.end());
-                            group_actions[g][t] = dist(rng);
-                        }
+                        std::discrete_distribution<int> dist(probs.begin(), probs.end());
+                        group_actions[g][t] = dist(rng);
                         if (group_actions[g][t] == tgt_train[t]) ++correct;
                     }
                     group_rewards[g] = static_cast<float>(correct) / static_cast<float>(cfg.seq_len);
+                    group_old_lp[g] = gather_logprobs(base_logits.data(), group_actions[g], cfg.seq_len, cfg.vocab);
                 }
                 scratch_arena().restore(cp);
             }
@@ -403,28 +393,30 @@ int main(int argc, char** argv) {
             for (float r : group_rewards) var_r += (r - mean_r) * (r - mean_r);
             float std_r = std::sqrt(var_r / static_cast<float>(cfg.group_size)) + 1e-6f;
 
-            auto cp = scratch_arena().save();
-            if (use_scno) opt_scno->zero_grad();
-            else opt_adamw->zero_grad();
-
             float step_loss = 0.0f, step_kl = 0.0f;
-            RooflineRouter::set_policy(ORVX_BACKEND_CPU);
-            for (int g = 0; g < cfg.group_size; ++g) {
-                float adv_val = (group_rewards[g] - mean_r) / std_r;
-                std::vector<float> adv(cfg.seq_len, adv_val);
-                Tensor pol_logits = forward_logits(X_train, true);
-                auto old_lp = gather_logprobs(pol_logits.data(), group_actions[g], cfg.seq_len, cfg.vocab);
-                auto r_lp = gather_logprobs(frozen_ref_logits.data(), group_actions[g], cfg.seq_len, cfg.vocab);
-                float gl = 0.0f, gkl = 0.0f;
-                Tensor loss = grpo_loss(pol_logits, old_lp, r_lp, group_actions[g], adv,
-                                        cfg.clip_eps, cfg.kl_coef, &gl, &gkl);
-                loss.backward();
-                step_loss += gl / cfg.group_size;
-                step_kl += gkl / cfg.group_size;
+            for (int ep = 0; ep < 2; ++ep) {
+                auto cp = scratch_arena().save();
+                if (use_scno) opt_scno->zero_grad();
+                else opt_adamw->zero_grad();
+
+                step_loss = 0.0f;
+                step_kl = 0.0f;
+                for (int g = 0; g < cfg.group_size; ++g) {
+                    float adv_val = (group_rewards[g] - mean_r) / std_r;
+                    std::vector<float> adv(cfg.seq_len, adv_val);
+                    Tensor pol_logits = forward_logits(X_train, true);
+                    auto r_lp = gather_logprobs(frozen_ref_logits.data(), group_actions[g], cfg.seq_len, cfg.vocab);
+                    float gl = 0.0f, gkl = 0.0f;
+                    Tensor loss = grpo_loss(pol_logits, group_old_lp[g], r_lp, group_actions[g], adv,
+                                            cfg.clip_eps, cfg.kl_coef, &gl, &gkl);
+                    loss.backward();
+                    step_loss += gl / cfg.group_size;
+                    step_kl += gkl / cfg.group_size;
+                }
+                if (use_scno) opt_scno->step();
+                else opt_adamw->step();
+                scratch_arena().restore(cp);
             }
-            if (use_scno) opt_scno->step();
-            else opt_adamw->step();
-            scratch_arena().restore(cp);
 
             if (s == 0 || (s + 1) % cfg.log_every == 0 || s + 1 == cfg.steps) {
                 float val_ce = eval_ce(X_val, tgt_val);
@@ -449,7 +441,6 @@ int main(int argc, char** argv) {
             make_batch(batch_start, X_train, tgt_train);
 
             auto cp = scratch_arena().save();
-            RooflineRouter::set_policy(ORVX_BACKEND_CPU);
             if (use_scno) opt_scno->zero_grad();
             else opt_adamw->zero_grad();
 

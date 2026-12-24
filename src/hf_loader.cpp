@@ -47,16 +47,31 @@ bool ModelConfig::load(const std::string& config_json_path) {
     std::string txt = read_file_str(config_json_path);
     if (txt.empty()) return false;
     extract_json_string(txt, "model_type", model_type);
+    std::string scope = txt;
+    size_t tc = txt.find("\"text_config\"");
+    if (tc != std::string::npos) {
+        size_t ob = txt.find('{', tc);
+        if (ob != std::string::npos) {
+            int depth = 0;
+            size_t j = ob;
+            do {
+                if (txt[j] == '{') ++depth;
+                else if (txt[j] == '}') --depth;
+                ++j;
+            } while (j < txt.size() && depth > 0);
+            scope = txt.substr(ob, j - ob);
+        }
+    }
     double v = 0.0;
-    if (extract_json_number(txt, "hidden_size", v)) hidden_size = static_cast<int>(v);
-    if (extract_json_number(txt, "intermediate_size", v)) intermediate_size = static_cast<int>(v);
-    if (extract_json_number(txt, "num_hidden_layers", v)) num_hidden_layers = static_cast<int>(v);
-    if (extract_json_number(txt, "num_attention_heads", v)) num_attention_heads = static_cast<int>(v);
-    if (extract_json_number(txt, "num_key_value_heads", v)) num_key_value_heads = static_cast<int>(v);
+    if (extract_json_number(scope, "hidden_size", v)) hidden_size = static_cast<int>(v);
+    if (extract_json_number(scope, "intermediate_size", v)) intermediate_size = static_cast<int>(v);
+    if (extract_json_number(scope, "num_hidden_layers", v)) num_hidden_layers = static_cast<int>(v);
+    if (extract_json_number(scope, "num_attention_heads", v)) num_attention_heads = static_cast<int>(v);
+    if (extract_json_number(scope, "num_key_value_heads", v)) num_key_value_heads = static_cast<int>(v);
     else num_key_value_heads = num_attention_heads;
-    if (extract_json_number(txt, "vocab_size", v)) vocab_size = static_cast<int>(v);
-    if (extract_json_number(txt, "rms_norm_eps", v)) rms_norm_eps = static_cast<float>(v);
-    if (extract_json_number(txt, "rope_theta", v)) rope_theta = static_cast<float>(v);
+    if (extract_json_number(scope, "vocab_size", v)) vocab_size = static_cast<int>(v);
+    if (extract_json_number(scope, "rms_norm_eps", v)) rms_norm_eps = static_cast<float>(v);
+    if (extract_json_number(scope, "rope_theta", v)) rope_theta = static_cast<float>(v);
     return true;
 }
 
@@ -127,10 +142,19 @@ bool BPETokenizer::load(const std::string& tokenizer_json_path) {
             while (i < txt.size()) {
                 while (i < txt.size() && (txt[i] == ' ' || txt[i] == '\n' || txt[i] == '\r' || txt[i] == '\t' || txt[i] == ',')) ++i;
                 if (i >= txt.size() || txt[i] == ']') break;
-                std::string entry = parse_str_at(txt, i);
-                size_t sp = entry.find(' ');
-                if (sp != std::string::npos) {
-                    merges.emplace_back(entry.substr(0, sp), entry.substr(sp + 1));
+                if (txt[i] == '[') {
+                    ++i;
+                    std::string a = parse_str_at(txt, i);
+                    std::string b = parse_str_at(txt, i);
+                    while (i < txt.size() && txt[i] != ']') ++i;
+                    if (i < txt.size() && txt[i] == ']') ++i;
+                    if (!a.empty() && !b.empty()) merges.emplace_back(std::move(a), std::move(b));
+                } else {
+                    std::string entry = parse_str_at(txt, i);
+                    size_t sp = entry.find(' ');
+                    if (sp != std::string::npos) {
+                        merges.emplace_back(entry.substr(0, sp), entry.substr(sp + 1));
+                    }
                 }
             }
         }

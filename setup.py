@@ -20,7 +20,7 @@ class CMakeBuildPy(build_py):
             raise RuntimeError("cmake is required to build liborvex from source (install cmake>=3.20 or use a prebuilt wheel)")
         if not (root / "CMakeLists.txt").exists():
             raise RuntimeError("CMakeLists.txt not found in source tree")
-        cmake_args = [cmake, "-S", str(root), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release"]
+        cmake_args = [cmake, "-S", str(root), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release", "-DORVEX_PORTABLE=ON"]
         if platform.system() == "Darwin":
             deploy = os.environ.get("MACOSX_DEPLOYMENT_TARGET", "14.0")
             cmake_args.append(f"-DCMAKE_OSX_DEPLOYMENT_TARGET={deploy}")

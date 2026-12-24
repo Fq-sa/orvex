@@ -90,8 +90,56 @@ void fused_split_swiglu_f16(const orvx_buffer_t& gate_up_f16, const orvx_buffer_
 void add_f16(const orvx_buffer_t& a_f16, const orvx_buffer_t& b_f16, const orvx_buffer_t& out_f16, size_t n);
 
 void gelu_f32(const orvx_buffer_t& x, const orvx_buffer_t& out, size_t n);
+void gelu_backward_f32(const orvx_buffer_t& x, const orvx_buffer_t& dy, const orvx_buffer_t& dx, size_t n);
+void relu_f32(const orvx_buffer_t& x, const orvx_buffer_t& out, size_t n);
+void relu_backward_f32(const orvx_buffer_t& x, const orvx_buffer_t& dy, const orvx_buffer_t& dx, size_t n);
+void scale_f32(const orvx_buffer_t& x, const orvx_buffer_t& out, float scale, size_t n);
+void scale_add_inplace_f32(const orvx_buffer_t& dy, const orvx_buffer_t& dx, float scale, size_t n);
+void sigmoid_mul_f32(const orvx_buffer_t& a, const orvx_buffer_t& gate, const orvx_buffer_t& out, size_t n);
+void sigmoid_mul_backward_f32(const orvx_buffer_t& a, const orvx_buffer_t& gate, const orvx_buffer_t& dy,
+                              const orvx_buffer_t* da, const orvx_buffer_t* dgate, size_t n);
 void layer_norm_f32(const orvx_buffer_t& x, const orvx_buffer_t& gamma, const orvx_buffer_t& beta,
                     const orvx_buffer_t& out, int rows, int cols, float eps = 1e-5f);
+void layer_norm_backward_f32(const orvx_buffer_t& x, const orvx_buffer_t& gamma, const orvx_buffer_t& dy,
+                             const orvx_buffer_t* dx, const orvx_buffer_t* dgamma, const orvx_buffer_t* dbeta,
+                             int rows, int cols, float eps = 1e-5f);
+void grpo_loss_f32(const orvx_buffer_t& policy_logits, const orvx_buffer_t& old_logprobs,
+                   const orvx_buffer_t& ref_logprobs, const orvx_buffer_t& actions_i32,
+                   const orvx_buffer_t& advantages, const orvx_buffer_t& row_losses,
+                   const orvx_buffer_t& row_kls, const orvx_buffer_t* dlogits,
+                   int rows, int vocab_size, float clip_eps, float kl_coef);
+void q4_embed_lookup_f32(const orvx_buffer_t& packed, const orvx_buffer_t& scales,
+                         const orvx_buffer_t& ids_i32, const orvx_buffer_t& out,
+                         int seq_len, int vocab_size, int dim);
+void deltanet_conv1d_silu_f32(const orvx_buffer_t& x, const orvx_buffer_t& w,
+                              const orvx_buffer_t& pre_out, const orvx_buffer_t& out,
+                              int seq_len, int channels, int kernel_size);
+void deltanet_conv1d_silu_backward_f32(const orvx_buffer_t& pre, const orvx_buffer_t& w,
+                                       const orvx_buffer_t& dy, const orvx_buffer_t& dx,
+                                       int seq_len, int channels, int kernel_size);
+void head_rms_norm_partial_rope_f32(const orvx_buffer_t& x, const orvx_buffer_t& w,
+                                    const orvx_buffer_t& out, const orvx_buffer_t& inv_rms_out,
+                                    int seq_len, int num_heads, int head_dim, int rotary_dim,
+                                    float theta, float eps);
+void head_rms_norm_partial_rope_backward_f32(const orvx_buffer_t& x, const orvx_buffer_t& w,
+                                             const orvx_buffer_t& inv_rms, const orvx_buffer_t& dy,
+                                             const orvx_buffer_t& dx,
+                                             int seq_len, int num_heads, int head_dim, int rotary_dim,
+                                             float theta);
+void gated_deltanet_f32(const orvx_buffer_t& qkv_act, const orvx_buffer_t& z,
+                        const orvx_buffer_t& a, const orvx_buffer_t& b,
+                        const orvx_buffer_t& A_log, const orvx_buffer_t& dt_bias,
+                        const orvx_buffer_t& norm_w, const orvx_buffer_t& raw_out,
+                        const orvx_buffer_t& out, const orvx_buffer_t& state_scratch,
+                        int seq_len, int n_kh, int kd, int n_vh, int vd, float eps);
+void gated_deltanet_backward_f32(const orvx_buffer_t& qkv_act, const orvx_buffer_t& z,
+                                 const orvx_buffer_t& a, const orvx_buffer_t& b,
+                                 const orvx_buffer_t& A_log, const orvx_buffer_t& dt_bias,
+                                 const orvx_buffer_t& norm_w, const orvx_buffer_t& raw_out,
+                                 const orvx_buffer_t& dy,
+                                 const orvx_buffer_t* dqkv, const orvx_buffer_t* dz,
+                                 const orvx_buffer_t* da, const orvx_buffer_t* db,
+                                 int seq_len, int n_kh, int kd, int n_vh, int vd, float eps);
 void conv2d_f32(const orvx_buffer_t& input, const orvx_buffer_t& weight, const orvx_buffer_t* bias,
                 const orvx_buffer_t& out, int N, int C_in, int H, int W,
                 int C_out, int KH, int KW, int stride, int padding);
@@ -168,9 +216,13 @@ bool copy_d2h(void* dst_host, const void* src_dev, size_t bytes);
 bool compile_and_launch_jit(const KernelCodegen::GeneratedKernel& kernel,
                             const std::vector<void*>& dev_inputs,
                             void* dev_output, uint32_t num_elements);
-bool matmul_f32(void* dA, void* dB, void* dC, int M, int N, int K);
+bool matmul_f32(void* dA, void* dB, void* dC, int M, int N, int K, bool transA = false, bool transB = false, float beta = 0.0f);
 bool fused_swiglu_f32(void* dGate, void* dUp, void* dOut, uint32_t n);
+bool fused_swiglu_backward_f32(void* dGate, void* dUp, void* dY, void* dGateOut, void* dUpOut, uint32_t n);
 bool rms_norm_f32(void* dX, void* dW, void* dOut, int rows, int cols, float eps = 1e-6f);
+bool gelu_f32(void* dX, void* dOut, uint32_t n);
+bool layer_norm_f32(void* dX, void* dG, void* dB, void* dOut, int rows, int cols, float eps = 1e-5f);
+bool apply_rope_f32(void* dX, int seq_len, int num_heads, int head_dim, float theta = 10000.0f, bool backward = false);
 bool causal_attention_f32(void* dQ, void* dK, void* dV, void* dO, int seq_len, int num_heads, int head_dim);
 bool cross_entropy_f32(void* dLogits, void* dTargets, void* dLoss, void* dLogitsGrad, int rows, int vocab);
 bool fused_adamw_f32(void* dP, void* dG, void* dM, void* dV, uint32_t n, float lr, float b1, float b2, float eps, float wd, int step);
@@ -188,9 +240,13 @@ bool copy_d2h(void* dst_host, const void* src_dev, size_t bytes);
 bool compile_and_launch_jit(const KernelCodegen::GeneratedKernel& kernel,
                             const std::vector<void*>& dev_inputs,
                             void* dev_output, uint32_t num_elements);
-bool matmul_f32(void* dA, void* dB, void* dC, int M, int N, int K);
+bool matmul_f32(void* dA, void* dB, void* dC, int M, int N, int K, bool transA = false, bool transB = false, float beta = 0.0f);
 bool fused_swiglu_f32(void* dGate, void* dUp, void* dOut, uint32_t n);
+bool fused_swiglu_backward_f32(void* dGate, void* dUp, void* dY, void* dGateOut, void* dUpOut, uint32_t n);
 bool rms_norm_f32(void* dX, void* dW, void* dOut, int rows, int cols, float eps = 1e-6f);
+bool gelu_f32(void* dX, void* dOut, uint32_t n);
+bool layer_norm_f32(void* dX, void* dG, void* dB, void* dOut, int rows, int cols, float eps = 1e-5f);
+bool apply_rope_f32(void* dX, int seq_len, int num_heads, int head_dim, float theta = 10000.0f, bool backward = false);
 bool causal_attention_f32(void* dQ, void* dK, void* dV, void* dO, int seq_len, int num_heads, int head_dim);
 bool cross_entropy_f32(void* dLogits, void* dTargets, void* dLoss, void* dLogitsGrad, int rows, int vocab);
 bool fused_adamw_f32(void* dP, void* dG, void* dM, void* dV, uint32_t n, float lr, float b1, float b2, float eps, float wd, int step);

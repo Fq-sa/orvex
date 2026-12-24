@@ -69,16 +69,26 @@ static Tensor linear_with_lora(const Tensor& x, const Tensor& w, const LoRAAdapt
     Tensor scaled = Tensor::empty(delta.shape(), delta.requires_grad(), false);
     const float sc = lora.scale;
     const size_t n = delta.numel();
-    for (size_t i = 0; i < n; ++i) scaled.data()[i] = delta.data()[i] * sc;
+    bool use_gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
+    if (use_gpu) {
+        metal::scale_f32(delta.buffer(), scaled.buffer(), sc, n);
+    } else {
+        for (size_t i = 0; i < n; ++i) scaled.data()[i] = delta.data()[i] * sc;
+    }
     if (delta.requires_grad()) {
         auto d_impl = delta.impl();
         auto s_impl = scaled.impl();
         s_impl->parents = {d_impl};
         s_impl->backward_fn = [d_impl, s_impl, sc]() {
             d_impl->ensure_grad();
-            const float* g = s_impl->grad_ptr();
-            float* dg = d_impl->grad_ptr();
-            for (size_t i = 0; i < d_impl->numel; ++i) dg[i] += g[i] * sc;
+            bool gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
+            if (gpu) {
+                metal::scale_add_inplace_f32(s_impl->grad, d_impl->grad, sc, d_impl->numel);
+            } else {
+                const float* g = s_impl->grad_ptr();
+                float* dg = d_impl->grad_ptr();
+                for (size_t i = 0; i < d_impl->numel; ++i) dg[i] += g[i] * sc;
+            }
         };
     }
     return add(base, scaled);

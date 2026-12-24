@@ -8,8 +8,10 @@
 #if defined(__APPLE__)
 #include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
+#include <sys/sysctl.h>
 #else
 #include <dlfcn.h>
+#include <unistd.h>
 #endif
 
 #if defined(__aarch64__)
@@ -23,18 +25,36 @@ orvx_device_info_t device_info() {
     orvx_device_info_t info{};
     info.backend = ORVX_BACKEND_CPU;
 #if defined(__APPLE__) && defined(__aarch64__)
-    std::snprintf(info.name, sizeof(info.name), "Apple Silicon NEON + AMX");
+    char brand[128]{};
+    size_t blen = sizeof(brand);
+    if (sysctlbyname("machdep.cpu.brand_string", brand, &blen, nullptr, 0) == 0 && brand[0]) {
+        std::snprintf(info.name, sizeof(info.name), "%s (NEON + AMX)", brand);
+    } else {
+        std::snprintf(info.name, sizeof(info.name), "Apple Silicon NEON + AMX");
+    }
+    uint64_t mem = 0;
+    size_t mlen = sizeof(mem);
+    if (sysctlbyname("hw.memsize", &mem, &mlen, nullptr, 0) == 0) info.memory_bytes = mem;
+    uint32_t ncpu = 0;
+    size_t clen = sizeof(ncpu);
+    if (sysctlbyname("hw.logicalcpu", &ncpu, &clen, nullptr, 0) == 0) info.compute_units = static_cast<int>(ncpu);
 #elif defined(__aarch64__)
     std::snprintf(info.name, sizeof(info.name), "ARM64 NEON CPU");
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long psize = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && psize > 0) info.memory_bytes = static_cast<uint64_t>(pages) * static_cast<uint64_t>(psize);
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu > 0) info.compute_units = static_cast<int>(ncpu);
 #elif defined(__x86_64__) || defined(_M_X64)
     std::snprintf(info.name, sizeof(info.name), "x86_64 SIMD CPU");
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long psize = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && psize > 0) info.memory_bytes = static_cast<uint64_t>(pages) * static_cast<uint64_t>(psize);
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu > 0) info.compute_units = static_cast<int>(ncpu);
 #else
     std::snprintf(info.name, sizeof(info.name), "Orvex Portable CPU");
 #endif
-    info.memory_bytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
-    info.compute_units = 10;
-    info.peak_fp32_gflops = 1850.0;
-    info.bandwidth_gbps = 120.0;
     info.zero_copy = 1;
     return info;
 }

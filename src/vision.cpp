@@ -68,7 +68,7 @@ Tensor conv2d(const Tensor& input, const Tensor& weight, const Tensor& bias,
     bool req = is_grad_enabled() && (input.requires_grad() || weight.requires_grad() || (has_bias && bias.requires_grad()));
     Tensor out = Tensor::empty({N, C_out, OH, OW}, req, false);
 
-    bool use_gpu = metal::in_graph() || (RooflineRouter::get_policy() == ORVX_BACKEND_METAL && metal::is_available());
+    bool use_gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
     if (use_gpu) {
         orvx_buffer_t b_buf{};
         const orvx_buffer_t* b_ptr = nullptr;
@@ -111,7 +111,7 @@ Tensor conv2d(const Tensor& input, const Tensor& weight, const Tensor& bias,
             if (w_impl->requires_grad) w_impl->ensure_grad();
             if (b_impl && b_impl->requires_grad) b_impl->ensure_grad();
 
-            bool gpu_bwd = metal::in_graph() || (RooflineRouter::get_policy() == ORVX_BACKEND_METAL && metal::is_available());
+            bool gpu_bwd = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
             if (gpu_bwd) {
                 const orvx_buffer_t* dx_p = x_impl->requires_grad ? &x_impl->grad : nullptr;
                 const orvx_buffer_t* dw_p = w_impl->requires_grad ? &w_impl->grad : nullptr;
@@ -234,7 +234,7 @@ Tensor layer_norm(const Tensor& x, const Tensor& gamma, const Tensor& beta, floa
     bool req = is_grad_enabled() && (x.requires_grad() || gamma.requires_grad() || beta.requires_grad());
     Tensor out = Tensor::empty(x.shape(), req, false);
 
-    bool use_gpu = metal::in_graph() || (RooflineRouter::get_policy() == ORVX_BACKEND_METAL && metal::is_available());
+    bool use_gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
     if (use_gpu) {
         metal::layer_norm_f32(x.buffer(), gamma.buffer(), beta.buffer(), out.buffer(), rows, cols, eps);
     } else {
@@ -267,6 +267,16 @@ Tensor layer_norm(const Tensor& x, const Tensor& gamma, const Tensor& beta, floa
             if (x_impl->requires_grad) x_impl->ensure_grad();
             if (g_impl->requires_grad) g_impl->ensure_grad();
             if (b_impl->requires_grad) b_impl->ensure_grad();
+
+            bool gpu_bwd = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
+            if (gpu_bwd) {
+                const orvx_buffer_t* dx_p = x_impl->requires_grad ? &x_impl->grad : nullptr;
+                const orvx_buffer_t* dg_p = g_impl->requires_grad ? &g_impl->grad : nullptr;
+                const orvx_buffer_t* db_p = b_impl->requires_grad ? &b_impl->grad : nullptr;
+                metal::layer_norm_backward_f32(x_impl->data, g_impl->data, o_impl->grad,
+                                               dx_p, dg_p, db_p, rows, cols, eps);
+                return;
+            }
 
             for (int r = 0; r < rows; ++r) {
                 const float* xr = x_impl->ptr() + static_cast<size_t>(r) * cols;
@@ -400,7 +410,7 @@ Tensor group_norm(const Tensor& x, const Tensor& gamma, const Tensor& beta,
 Tensor gelu(const Tensor& x) {
     bool req = is_grad_enabled() && x.requires_grad();
     Tensor out = Tensor::empty(x.shape(), req, false);
-    bool use_gpu = metal::in_graph() || (RooflineRouter::get_policy() == ORVX_BACKEND_METAL && metal::is_available());
+    bool use_gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
     if (use_gpu) {
         metal::gelu_f32(x.buffer(), out.buffer(), x.numel());
     } else {
@@ -418,6 +428,11 @@ Tensor gelu(const Tensor& x) {
         o_impl->parents = {x_impl};
         o_impl->backward_fn = [x_impl, o_impl]() {
             x_impl->ensure_grad();
+            bool gpu_bwd = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
+            if (gpu_bwd) {
+                metal::gelu_backward_f32(x_impl->data, o_impl->grad, x_impl->grad, x_impl->numel);
+                return;
+            }
             constexpr float c0 = 0.7978845608f;
             constexpr float c1 = 0.044715f;
             for (size_t i = 0; i < x_impl->numel; ++i) {
@@ -437,8 +452,13 @@ Tensor gelu(const Tensor& x) {
 Tensor relu(const Tensor& x) {
     bool req = is_grad_enabled() && x.requires_grad();
     Tensor out = Tensor::empty(x.shape(), req, false);
-    for (size_t i = 0; i < x.numel(); ++i) {
-        out.data()[i] = x.data()[i] > 0.0f ? x.data()[i] : 0.0f;
+    bool use_gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
+    if (use_gpu) {
+        metal::relu_f32(x.buffer(), out.buffer(), x.numel());
+    } else {
+        for (size_t i = 0; i < x.numel(); ++i) {
+            out.data()[i] = x.data()[i] > 0.0f ? x.data()[i] : 0.0f;
+        }
     }
     if (req) {
         auto x_impl = x.impl();
@@ -446,6 +466,11 @@ Tensor relu(const Tensor& x) {
         o_impl->parents = {x_impl};
         o_impl->backward_fn = [x_impl, o_impl]() {
             x_impl->ensure_grad();
+            bool gpu_bwd = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
+            if (gpu_bwd) {
+                metal::relu_backward_f32(x_impl->data, o_impl->grad, x_impl->grad, x_impl->numel);
+                return;
+            }
             for (size_t i = 0; i < x_impl->numel; ++i) {
                 if (x_impl->ptr()[i] > 0.0f) x_impl->grad_ptr()[i] += o_impl->grad_ptr()[i];
             }
