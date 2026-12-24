@@ -25,6 +25,42 @@ static Tensor transpose_2d_persistent(const Tensor& src) {
     return dst;
 }
 
+static Tensor add_row_bias(const Tensor& x, const Tensor& bias) {
+    if (!bias.impl() || bias.numel() == 0) return x;
+    const int64_t rows = x.shape()[0];
+    const int64_t cols = x.shape()[1];
+    Tensor out = Tensor::empty(x.shape(), x.requires_grad() || bias.requires_grad(), false);
+    const float* xp = x.data();
+    const float* bp = bias.data();
+    float* op = out.data();
+    for (int64_t r = 0; r < rows; ++r) {
+        const float* xr = xp + r * cols;
+        float* orow = op + r * cols;
+        for (int64_t c = 0; c < cols; ++c) orow[c] = xr[c] + bp[c];
+    }
+    if (out.requires_grad()) {
+        auto x_impl = x.impl();
+        auto b_impl = bias.impl();
+        auto o_impl = out.impl();
+        o_impl->parents = {x_impl, b_impl};
+        o_impl->backward_fn = [x_impl, b_impl, o_impl, rows, cols]() {
+            if (x_impl->requires_grad) {
+                x_impl->ensure_grad();
+                cpu::add_inplace_f32(x_impl->grad_ptr(), o_impl->grad_ptr(), x_impl->numel);
+            }
+            if (b_impl->requires_grad) {
+                b_impl->ensure_grad();
+                float* db = b_impl->grad_ptr();
+                for (int64_t r = 0; r < rows; ++r) {
+                    const float* gr = o_impl->grad_ptr() + r * cols;
+                    for (int64_t c = 0; c < cols; ++c) db[c] += gr[c];
+                }
+            }
+        };
+    }
+    return out;
+}
+
 static Tensor linear_with_lora(const Tensor& x, const Tensor& w, const LoRAAdapter& lora) {
     Tensor base = matmul(x, w);
     if (!lora.active) return base;
@@ -134,6 +170,9 @@ bool TransformerLM::load_from_hf_dir(const std::string& dir_path) {
         ly.w_k = transpose_2d_persistent(*wk);
         ly.w_v = transpose_2d_persistent(*wv);
         ly.w_o = transpose_2d_persistent(*wo);
+        if (Tensor* bq = find_w(p + "self_attn.q_proj.bias")) ly.b_q = *bq;
+        if (Tensor* bk = find_w(p + "self_attn.k_proj.bias")) ly.b_k = *bk;
+        if (Tensor* bv = find_w(p + "self_attn.v_proj.bias")) ly.b_v = *bv;
         ly.w_gate = transpose_2d_persistent(*wg);
         ly.w_up = transpose_2d_persistent(*wu);
         ly.w_down = transpose_2d_persistent(*wd);
@@ -277,9 +316,9 @@ Tensor TransformerLM::forward_logits(const std::vector<int32_t>& token_ids) {
     }
     for (auto& ly : layers) {
         Tensor hn = rms_norm(h, ly.input_norm, config.rms_norm_eps);
-        Tensor q = apply_rope(linear_with_lora(hn, ly.w_q, ly.lora_q), H, config.rope_theta);
-        Tensor k = apply_rope(matmul(hn, ly.w_k), KVH, config.rope_theta);
-        Tensor v = linear_with_lora(hn, ly.w_v, ly.lora_v);
+        Tensor q = apply_rope(add_row_bias(linear_with_lora(hn, ly.w_q, ly.lora_q), ly.b_q), H, config.rope_theta);
+        Tensor k = apply_rope(add_row_bias(matmul(hn, ly.w_k), ly.b_k), KVH, config.rope_theta);
+        Tensor v = add_row_bias(linear_with_lora(hn, ly.w_v, ly.lora_v), ly.b_v);
 
         Tensor k_exp = expand_kv_heads(k, S, KVH, H, HD);
         Tensor v_exp = expand_kv_heads(v, S, KVH, H, HD);

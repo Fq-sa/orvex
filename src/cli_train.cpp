@@ -120,13 +120,31 @@ int main(int argc, char** argv) {
     RooflineRouter::set_policy(ORVX_BACKEND_METAL);
 
     if (!cfg.hf_dir.empty()) {
+        auto t_load0 = Clock::now();
         hf::TransformerLM lm;
         if (!lm.load_from_hf_dir(cfg.hf_dir)) {
             std::cerr << "Failed to load Hugging Face model dir: " << cfg.hf_dir << "\n";
             return 1;
         }
+        double load_s = std::chrono::duration<double>(Clock::now() - t_load0).count();
+        std::cout << "Loaded HF model: " << lm.config.model_type
+                  << " | layers=" << lm.config.num_hidden_layers
+                  << " | hidden=" << lm.config.hidden_size
+                  << " | heads=" << lm.config.num_attention_heads << ":" << lm.config.num_key_value_heads
+                  << " | vocab=" << lm.config.vocab_size
+                  << " | load_time=" << std::fixed << std::setprecision(2) << load_s << "s"
+                  << " | rss=" << peak_rss_mb() << " MB\n";
+
         ByteTokenizer bt;
-        std::vector<int32_t> prompt_ids = lm.has_bpe ? lm.tokenizer.encode(cfg.prompt) : bt.encode(cfg.prompt);
+        std::string train_text = cfg.prompt;
+        if (!cfg.data_path.empty()) {
+            std::ifstream df(cfg.data_path);
+            if (df) {
+                std::string all((std::istreambuf_iterator<char>(df)), std::istreambuf_iterator<char>());
+                if (!all.empty()) train_text = all;
+            }
+        }
+        std::vector<int32_t> prompt_ids = lm.has_bpe ? lm.tokenizer.encode(train_text) : bt.encode(train_text);
         for (auto& id : prompt_ids) id = std::max(0, id % lm.config.vocab_size);
         if (cfg.mode == "generate") {
             auto out_ids = lm.generate(prompt_ids, cfg.max_new_tokens, cfg.temperature);
@@ -137,9 +155,12 @@ int main(int argc, char** argv) {
         lm.inject_lora(cfg.lora_rank, static_cast<float>(cfg.lora_rank * 2));
         auto params = lm.lora_parameters();
         OrvexSCNO opt(params, cfg.lr);
-        std::vector<int32_t> inp(prompt_ids.begin(), prompt_ids.end() - 1);
-        std::vector<int32_t> tgt(prompt_ids.begin() + 1, prompt_ids.end());
+        size_t max_toks = std::min(prompt_ids.size(), static_cast<size_t>(cfg.seq_len + 1));
+        std::vector<int32_t> inp(prompt_ids.begin(), prompt_ids.begin() + static_cast<ptrdiff_t>(max_toks - 1));
+        std::vector<int32_t> tgt(prompt_ids.begin() + 1, prompt_ids.begin() + static_cast<ptrdiff_t>(max_toks));
         if (inp.empty()) { inp = {0}; tgt = {1 % lm.config.vocab_size}; }
+
+        auto t_tr0 = Clock::now();
         for (int s = 1; s <= cfg.steps; ++s) {
             auto cp = scratch_arena().save();
             opt.zero_grad();
@@ -150,7 +171,12 @@ int main(int argc, char** argv) {
             opt.step();
             scratch_arena().restore(cp);
             if (s == 1 || s == cfg.steps || (cfg.log_every > 0 && s % cfg.log_every == 0)) {
-                std::cout << "hf_lora step=" << s << " loss=" << loss_val << "\n";
+                double el = std::chrono::duration<double>(Clock::now() - t_tr0).count();
+                double tps = (static_cast<double>(s) * inp.size()) / std::max(1e-6, el);
+                std::cout << "hf_lora step=" << s
+                          << " loss=" << std::setprecision(4) << loss_val
+                          << " tok/s=" << std::setprecision(1) << tps
+                          << " rss=" << std::setprecision(1) << peak_rss_mb() << " MB\n";
             }
         }
         if (!cfg.save_path.empty()) lm.save_lora(cfg.save_path);

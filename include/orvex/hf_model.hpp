@@ -23,6 +23,9 @@ struct TransformerLayer {
     Tensor w_k;
     Tensor w_v;
     Tensor w_o;
+    Tensor b_q;
+    Tensor b_k;
+    Tensor b_v;
     Tensor w_gate;
     Tensor w_up;
     Tensor w_down;
