@@ -26,6 +26,7 @@ add_library(orvex_core STATIC
     src/io.cpp
     src/hf_loader.cpp
     src/hf_model.cpp
+    src/qwen35.cpp
     src/distributed.cpp
     src/vision.cpp
 )
@@ -54,6 +55,12 @@ target_compile_options(orvex PRIVATE ${ORVEX_ARCH_FLAGS})
 add_executable(orvex-train src/cli_train.cpp)
 target_link_libraries(orvex-train PRIVATE orvex_core)
 target_compile_options(orvex-train PRIVATE ${ORVEX_ARCH_FLAGS})
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cli_qwen35.cpp")
+    add_executable(orvex-qwen35 src/cli_qwen35.cpp)
+    target_link_libraries(orvex-qwen35 PRIVATE orvex_core)
+    target_compile_options(orvex-qwen35 PRIVATE ${ORVEX_ARCH_FLAGS})
+endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/audit.cpp")
     add_executable(orvex-audit tests/audit.cpp)
