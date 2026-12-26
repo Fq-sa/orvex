@@ -14,7 +14,11 @@ struct Q4Weight {
     int K = 0;
     orvx_buffer_t packed{};
     orvx_buffer_t scales{};
-    bool valid() const { return N > 0 && K > 0 && packed.host_ptr != nullptr; }
+    bool valid() const {
+        return N > 0 && K > 0 && K % 64 == 0 && packed.host_ptr && scales.host_ptr &&
+               packed.size_bytes >= static_cast<size_t>(N) * K / 2 &&
+               scales.size_bytes >= static_cast<size_t>(N) * K / 32;
+    }
 };
 
 struct Qwen35Layer {
@@ -87,6 +91,8 @@ public:
                                   float temperature = 0.0f,
                                   int top_k = 40,
                                   uint64_t seed = 42);
+private:
+    bool read_weights(const std::string& dir_path);
 };
 
 Tensor q4_linear(const Tensor& x, const Q4Weight& w, const hf::LoRAAdapter* lora = nullptr);

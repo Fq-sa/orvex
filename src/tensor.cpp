@@ -3,6 +3,8 @@
 #include <cmath>
 #include <cstring>
 #include <random>
+#include <limits>
+#include <stdexcept>
 #include <unordered_set>
 
 namespace orvex {
@@ -57,7 +59,13 @@ void TensorImpl::zero_grad() {
 
 static size_t compute_numel(const std::vector<int64_t>& shape) {
     size_t n = 1;
-    for (int64_t d : shape) n *= static_cast<size_t>(d);
+    for (int64_t d : shape) {
+        if (d <= 0 || d > std::numeric_limits<int>::max())
+            throw std::invalid_argument("Tensor dimensions must be positive 32-bit integers");
+        if (n > SIZE_MAX / sizeof(float) / static_cast<size_t>(d))
+            throw std::overflow_error("Tensor size overflow");
+        n *= static_cast<size_t>(d);
+    }
     return n;
 }
 
@@ -109,12 +117,19 @@ void Tensor::backward() {
         };
     dfs(impl_);
 
+    // Preserve the caller's seed and accumulate only at leaves.
+    for (const auto& node : topo) {
+        if (node != impl_ && node->backward_fn) node->zero_grad();
+    }
+
     for (auto it = topo.rbegin(); it != topo.rend(); ++it) {
         if ((*it)->backward_fn) (*it)->backward_fn();
     }
 }
 
 Tensor matmul(const Tensor& A, const Tensor& B) {
+    if (A.shape().size() != 2 || B.shape().size() != 2 || A.shape()[1] != B.shape()[0])
+        throw std::invalid_argument("matmul requires [M,K] and [K,N]");
     const int M = static_cast<int>(A.shape()[0]);
     const int K = static_cast<int>(A.shape()[1]);
     const int N = static_cast<int>(B.shape()[1]);
@@ -135,7 +150,8 @@ Tensor matmul(const Tensor& A, const Tensor& B) {
             cuda::copy_h2d(dB, B.data(), static_cast<size_t>(K) * N * sizeof(float)) &&
             cuda::matmul_f32(dA, dB, dC, M, N, K, false, false, 0.0f)) {
             cuda::sync();
-            cuda::copy_d2h(C.data(), dC, static_cast<size_t>(M) * N * sizeof(float));
+            if (!cuda::copy_d2h(C.data(), dC, static_cast<size_t>(M) * N * sizeof(float)))
+                cpu::matmul_f32(A.data(), B.data(), C.data(), M, N, K);
         } else {
             cpu::matmul_f32(A.data(), B.data(), C.data(), M, N, K, false, false, 1.0f, 0.0f);
         }
@@ -148,7 +164,8 @@ Tensor matmul(const Tensor& A, const Tensor& B) {
             hip::copy_h2d(dB, B.data(), static_cast<size_t>(K) * N * sizeof(float)) &&
             hip::matmul_f32(dA, dB, dC, M, N, K, false, false, 0.0f)) {
             hip::sync();
-            hip::copy_d2h(C.data(), dC, static_cast<size_t>(M) * N * sizeof(float));
+            if (!hip::copy_d2h(C.data(), dC, static_cast<size_t>(M) * N * sizeof(float)))
+                cpu::matmul_f32(A.data(), B.data(), C.data(), M, N, K);
         } else {
             cpu::matmul_f32(A.data(), B.data(), C.data(), M, N, K, false, false, 1.0f, 0.0f);
         }
@@ -162,7 +179,7 @@ Tensor matmul(const Tensor& A, const Tensor& B) {
         auto b_impl = B.impl();
         auto c_impl = C.impl();
         c_impl->parents = {a_impl, b_impl};
-        c_impl->backward_fn = [a_impl, b_impl, c_impl, M, N, K]() {
+        c_impl->backward_fn = [a_impl, b_impl, c_impl = c_impl.get(), M, N, K]() {
             orvx_backend_t bdev = metal::in_graph() ? ORVX_BACKEND_METAL : RooflineRouter::choose_backend(2.0 * M * N * K, 0.0, true);
             if (a_impl->requires_grad) {
                 a_impl->ensure_grad();
@@ -180,6 +197,8 @@ Tensor matmul(const Tensor& A, const Tensor& B) {
 }
 
 Tensor rms_norm(const Tensor& x, const Tensor& weight, float eps) {
+    if (x.shape().size() != 2 || weight.numel() != static_cast<size_t>(x.shape()[1]) || !(eps > 0))
+        throw std::invalid_argument("rms_norm: expected matrix, matching weights and positive epsilon");
     const int rows = static_cast<int>(x.shape()[0]);
     const int cols = static_cast<int>(x.shape()[1]);
     bool req = is_grad_enabled() && (x.requires_grad() || weight.requires_grad());
@@ -197,7 +216,7 @@ Tensor rms_norm(const Tensor& x, const Tensor& weight, float eps) {
         auto w_impl = weight.impl();
         auto o_impl = out.impl();
         o_impl->parents = {x_impl, w_impl};
-        o_impl->backward_fn = [x_impl, w_impl, o_impl, rows, cols, eps]() {
+        o_impl->backward_fn = [x_impl, w_impl, o_impl = o_impl.get(), rows, cols, eps]() {
             bool use_gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
             if (x_impl->requires_grad) x_impl->ensure_grad();
             if (w_impl->requires_grad) w_impl->ensure_grad();
@@ -221,6 +240,8 @@ Tensor rms_norm(const Tensor& x, const Tensor& weight, float eps) {
 }
 
 Tensor fused_swiglu(const Tensor& gate, const Tensor& up) {
+    if (gate.shape() != up.shape())
+        throw std::invalid_argument("fused_swiglu: inputs must have the same shape");
     bool req = is_grad_enabled() && (gate.requires_grad() || up.requires_grad());
     Tensor out = Tensor::empty(gate.shape(), req, false);
 
@@ -236,7 +257,7 @@ Tensor fused_swiglu(const Tensor& gate, const Tensor& up) {
         auto u_impl = up.impl();
         auto o_impl = out.impl();
         o_impl->parents = {g_impl, u_impl};
-        o_impl->backward_fn = [g_impl, u_impl, o_impl]() {
+        o_impl->backward_fn = [g_impl, u_impl, o_impl = o_impl.get()]() {
             bool use_gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
             if (use_gpu && (g_impl->numel & 3) == 0) {
                 g_impl->ensure_grad();
@@ -258,6 +279,8 @@ Tensor fused_swiglu(const Tensor& gate, const Tensor& up) {
 }
 
 Tensor fused_split_swiglu(const Tensor& gate_up) {
+    if (gate_up.shape().size() != 2 || gate_up.shape()[1] % 2)
+        throw std::invalid_argument("fused_split_swiglu: expected an even number of columns");
     const int rows = static_cast<int>(gate_up.shape()[0]);
     const int hidden = static_cast<int>(gate_up.shape()[1]) / 2;
     bool req = is_grad_enabled() && gate_up.requires_grad();
@@ -276,7 +299,7 @@ Tensor fused_split_swiglu(const Tensor& gate_up) {
         auto gu_impl = gate_up.impl();
         auto o_impl = out.impl();
         o_impl->parents = {gu_impl};
-        o_impl->backward_fn = [gu_impl, o_impl, rows, hidden]() {
+        o_impl->backward_fn = [gu_impl, o_impl = o_impl.get(), rows, hidden]() {
             bool gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
             gu_impl->ensure_grad();
             if (gpu) {
@@ -298,6 +321,9 @@ Tensor fused_split_swiglu(const Tensor& gate_up) {
 }
 
 Tensor apply_rope(const Tensor& x, int num_heads, float theta) {
+    if (x.shape().size() != 2 || num_heads <= 0 || x.shape()[1] % num_heads ||
+        (x.shape()[1] / num_heads) % 2 || !(theta > 0))
+        throw std::invalid_argument("apply_rope: expected positive theta and even head width");
     const int seq_len = static_cast<int>(x.shape()[0]);
     const int d_model = static_cast<int>(x.shape()[1]);
     const int head_dim = d_model / num_heads;
@@ -316,7 +342,7 @@ Tensor apply_rope(const Tensor& x, int num_heads, float theta) {
         auto x_impl = x.impl();
         auto o_impl = out.impl();
         o_impl->parents = {x_impl};
-        o_impl->backward_fn = [x_impl, o_impl, seq_len, num_heads, head_dim, theta]() {
+        o_impl->backward_fn = [x_impl, o_impl = o_impl.get(), seq_len, num_heads, head_dim, theta]() {
             bool gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
             x_impl->ensure_grad();
             if (gpu && (o_impl->numel & 3) == 0) {
@@ -336,10 +362,31 @@ Tensor apply_rope(const Tensor& x, int num_heads, float theta) {
     return out;
 }
 
+static void attach_loss_gradient(Tensor& loss, const Tensor& logits, orvx_buffer_t grad) {
+    auto input = logits.impl();
+    auto* output = loss.impl().get();
+    output->parents = {input};
+    output->backward_fn = [input, output, grad]() {
+        input->ensure_grad();
+        float scale = output->grad_ptr()[0];
+        if (metal::in_graph() && (input->numel & 3) == 0) {
+            metal::scale_add_inplace_f32(grad, input->grad, scale, input->numel);
+        } else {
+            const auto* values = static_cast<const float*>(grad.host_ptr);
+            for (size_t i = 0; i < input->numel; ++i) input->grad_ptr()[i] += scale * values[i];
+        }
+    };
+}
+
 Tensor grpo_loss(const Tensor& policy_logits, const std::vector<float>& old_logprobs,
                  const std::vector<float>& ref_logprobs, const std::vector<int32_t>& actions,
                  const std::vector<float>& advantages, float clip_eps, float kl_coef,
                  float* out_loss, float* out_kl) {
+    if (policy_logits.shape().size() != 2 || actions.size() != static_cast<size_t>(policy_logits.shape()[0]) ||
+        old_logprobs.size() != actions.size() || ref_logprobs.size() != actions.size() || advantages.size() != actions.size() ||
+        !(clip_eps >= 0 && clip_eps <= 1) || !(kl_coef >= 0) ||
+        std::any_of(actions.begin(), actions.end(), [&](auto id) { return id < 0 || id >= policy_logits.shape()[1]; }))
+        throw std::invalid_argument("grpo_loss: invalid action, group shape or coefficients");
     const int rows = static_cast<int>(policy_logits.shape()[0]);
     const int vocab = static_cast<int>(policy_logits.shape()[1]);
     bool req = is_grad_enabled() && policy_logits.requires_grad();
@@ -350,7 +397,8 @@ Tensor grpo_loss(const Tensor& policy_logits, const std::vector<float>& old_logp
         std::memset(dlogits_buf.host_ptr, 0, policy_logits.numel() * sizeof(float));
     }
 
-    bool use_gpu = (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL) && !metal::in_graph();
+    const bool graph = metal::in_graph();
+    bool use_gpu = graph || RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL;
     float lv = 0.0f, klv = 0.0f;
     if (use_gpu) {
         auto b_old = scratch_arena().allocate(static_cast<size_t>(rows) * sizeof(float));
@@ -366,6 +414,7 @@ Tensor grpo_loss(const Tensor& policy_logits, const std::vector<float>& old_logp
         metal::grpo_loss_f32(policy_logits.buffer(), b_old, b_ref, b_act, b_adv,
                              b_rl, b_rkl, req ? &dlogits_buf : nullptr,
                              rows, vocab, clip_eps, kl_coef);
+        if (graph) { metal::end_graph_and_sync(); metal::begin_graph(); }
         double sl = 0.0, skl = 0.0;
         const float* rl = static_cast<const float*>(b_rl.host_ptr);
         const float* rkl = static_cast<const float*>(b_rkl.host_ptr);
@@ -382,21 +431,14 @@ Tensor grpo_loss(const Tensor& policy_logits, const std::vector<float>& old_logp
     if (out_loss) *out_loss = lv;
     if (out_kl) *out_kl = klv;
 
-    if (req) {
-        auto l_impl = policy_logits.impl();
-        auto o_impl = loss.impl();
-        o_impl->parents = {l_impl};
-        o_impl->backward_fn = [l_impl, dlogits_buf]() {
-            l_impl->ensure_grad();
-            bool gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
-            if (gpu && (l_impl->numel & 3) == 0) metal::add_inplace_f32(l_impl->grad, dlogits_buf, l_impl->numel);
-            else cpu::add_inplace_f32(l_impl->grad_ptr(), static_cast<const float*>(dlogits_buf.host_ptr), l_impl->numel);
-        };
-    }
+    if (req) attach_loss_gradient(loss, policy_logits, dlogits_buf);
     return loss;
 }
 
 Tensor causal_attention(const Tensor& Q, const Tensor& K, const Tensor& V, int num_heads) {
+    if (Q.shape().size() != 2 || Q.shape() != K.shape() || Q.shape() != V.shape() ||
+        num_heads <= 0 || Q.shape()[1] % num_heads)
+        throw std::invalid_argument("causal_attention: invalid Q, K, V shapes or head count");
     const int seq_len = static_cast<int>(Q.shape()[0]);
     const int d_model = static_cast<int>(Q.shape()[1]);
     const int head_dim = d_model / num_heads;
@@ -404,7 +446,7 @@ Tensor causal_attention(const Tensor& Q, const Tensor& K, const Tensor& V, int n
     Tensor O = Tensor::empty(Q.shape(), req, false);
 
     bool use_gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
-    if (use_gpu) {
+    if (use_gpu && head_dim <= 1024) {
         metal::causal_attention_f32(Q.buffer(), K.buffer(), V.buffer(), O.buffer(), seq_len, num_heads, head_dim);
     } else {
         cpu::causal_attention_f32(Q.data(), K.data(), V.data(), O.data(), seq_len, num_heads, head_dim);
@@ -416,12 +458,12 @@ Tensor causal_attention(const Tensor& Q, const Tensor& K, const Tensor& V, int n
         auto v_impl = V.impl();
         auto o_impl = O.impl();
         o_impl->parents = {q_impl, k_impl, v_impl};
-        o_impl->backward_fn = [q_impl, k_impl, v_impl, o_impl, seq_len, num_heads, head_dim]() {
+        o_impl->backward_fn = [q_impl, k_impl, v_impl, o_impl = o_impl.get(), seq_len, num_heads, head_dim]() {
             bool gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
             q_impl->ensure_grad();
             k_impl->ensure_grad();
             v_impl->ensure_grad();
-            if (gpu) {
+            if (gpu && head_dim <= 1024) {
                 metal::causal_attention_backward_f32(q_impl->data, k_impl->data, v_impl->data,
                                                      o_impl->grad, q_impl->grad, k_impl->grad, v_impl->grad,
                                                      seq_len, num_heads, head_dim);
@@ -437,65 +479,43 @@ Tensor causal_attention(const Tensor& Q, const Tensor& K, const Tensor& V, int n
 }
 
 Tensor cross_entropy(const Tensor& logits, const std::vector<int32_t>& targets, float* scalar_loss_out) {
+    if (logits.shape().size() != 2 || targets.size() != static_cast<size_t>(logits.shape()[0]) ||
+        std::any_of(targets.begin(), targets.end(), [&](auto id) { return id < 0 || id >= logits.shape()[1]; }))
+        throw std::invalid_argument("cross_entropy: target count or index out of range");
     const int rows = static_cast<int>(logits.shape()[0]);
     const int vocab = static_cast<int>(logits.shape()[1]);
     bool req = is_grad_enabled() && logits.requires_grad();
     Tensor loss = Tensor::empty({1}, req, false);
 
-    bool use_gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
-    if (use_gpu) {
-        orvx_buffer_t tgt_buf = scratch_arena().allocate(static_cast<size_t>(rows) * sizeof(int32_t));
-        std::memcpy(tgt_buf.host_ptr, targets.data(), static_cast<size_t>(rows) * sizeof(int32_t));
-        orvx_buffer_t row_losses = scratch_arena().allocate(static_cast<size_t>(rows) * sizeof(float));
-
-        auto l_impl = logits.impl();
-        if (!metal::in_graph()) {
-            metal::cross_entropy_f32(l_impl->data, tgt_buf, row_losses, l_impl->data, rows, vocab, false);
-            double s = 0.0;
-            const float* rl = static_cast<const float*>(row_losses.host_ptr);
-            for (int r = 0; r < rows; ++r) s += rl[r];
-            loss.data()[0] = static_cast<float>(s / std::max(1, rows));
-            if (scalar_loss_out) *scalar_loss_out = loss.data()[0];
-        } else {
-            loss.data()[0] = 0.0f;
-            if (!req) {
-                metal::cross_entropy_f32(l_impl->data, tgt_buf, row_losses, l_impl->data, rows, vocab, false);
-            }
-        }
-        if (req) {
-            l_impl->ensure_grad();
-            auto out_impl = loss.impl();
-            out_impl->parents = {l_impl};
-            out_impl->backward_fn = [l_impl, tgt_buf, row_losses, rows, vocab]() {
-                metal::cross_entropy_f32(l_impl->data, tgt_buf, row_losses, l_impl->grad, rows, vocab, true);
-            };
-        }
-        return loss;
-    }
-
-    orvx_buffer_t dlogits_buf{};
+    const bool graph = metal::in_graph();
+    const bool gpu = graph || RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL;
+    orvx_buffer_t grad{};
     if (req) {
-        dlogits_buf = scratch_arena().allocate(logits.numel() * sizeof(float));
-        std::memset(dlogits_buf.host_ptr, 0, logits.numel() * sizeof(float));
+        grad = scratch_arena().allocate(logits.numel() * sizeof(float));
+        std::memset(grad.host_ptr, 0, grad.size_bytes);
     }
-    cpu::cross_entropy_f32(logits.data(), targets.data(), loss.data(),
-                           req ? static_cast<float*>(dlogits_buf.host_ptr) : nullptr,
-                           rows, vocab);
+    if (gpu) {
+        auto ids = scratch_arena().allocate(targets.size() * sizeof(int32_t));
+        std::memcpy(ids.host_ptr, targets.data(), ids.size_bytes);
+        auto losses = scratch_arena().allocate(targets.size() * sizeof(float));
+        metal::cross_entropy_f32(logits.buffer(), ids, losses, req ? grad : logits.buffer(), rows, vocab, req);
+        if (graph) metal::end_graph_and_sync();
+        double sum = 0;
+        for (int r = 0; r < rows; ++r) sum += static_cast<const float*>(losses.host_ptr)[r];
+        loss.data()[0] = static_cast<float>(sum / rows);
+        if (graph) metal::begin_graph();
+    } else {
+        cpu::cross_entropy_f32(logits.data(), targets.data(), loss.data(),
+                               static_cast<float*>(grad.host_ptr), rows, vocab);
+    }
     if (scalar_loss_out) *scalar_loss_out = loss.data()[0];
-
-    if (req) {
-        auto l_impl = logits.impl();
-        auto out_impl = loss.impl();
-        out_impl->parents = {l_impl};
-        out_impl->backward_fn = [l_impl, dlogits_buf]() {
-            l_impl->ensure_grad();
-            cpu::add_inplace_f32(l_impl->grad_ptr(), static_cast<const float*>(dlogits_buf.host_ptr), l_impl->numel);
-        };
-    }
+    if (req) attach_loss_gradient(loss, logits, grad);
     return loss;
 }
 
 Tensor add(const Tensor& a, const Tensor& b) {
+    if (a.shape() != b.shape())
+        throw std::invalid_argument("add: inputs must have the same shape");
     bool req = is_grad_enabled() && (a.requires_grad() || b.requires_grad());
     Tensor out = Tensor::empty(a.shape(), req, false);
 
@@ -511,7 +531,7 @@ Tensor add(const Tensor& a, const Tensor& b) {
         auto b_impl = b.impl();
         auto o_impl = out.impl();
         o_impl->parents = {a_impl, b_impl};
-        o_impl->backward_fn = [a_impl, b_impl, o_impl]() {
+        o_impl->backward_fn = [a_impl, b_impl, o_impl = o_impl.get()]() {
             bool use_gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
             if (a_impl->requires_grad) {
                 a_impl->ensure_grad();

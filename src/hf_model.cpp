@@ -43,7 +43,7 @@ static Tensor add_row_bias(const Tensor& x, const Tensor& bias) {
         auto b_impl = bias.impl();
         auto o_impl = out.impl();
         o_impl->parents = {x_impl, b_impl};
-        o_impl->backward_fn = [x_impl, b_impl, o_impl, rows, cols]() {
+        o_impl->backward_fn = [x_impl, b_impl, o_impl = o_impl.get(), rows, cols]() {
             if (x_impl->requires_grad) {
                 x_impl->ensure_grad();
                 cpu::add_inplace_f32(x_impl->grad_ptr(), o_impl->grad_ptr(), x_impl->numel);
@@ -79,7 +79,7 @@ static Tensor linear_with_lora(const Tensor& x, const Tensor& w, const LoRAAdapt
         auto d_impl = delta.impl();
         auto s_impl = scaled.impl();
         s_impl->parents = {d_impl};
-        s_impl->backward_fn = [d_impl, s_impl, sc]() {
+        s_impl->backward_fn = [d_impl, s_impl = s_impl.get(), sc]() {
             d_impl->ensure_grad();
             bool gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
             if (gpu) {
@@ -112,7 +112,7 @@ static Tensor expand_kv_heads(const Tensor& kv, int seq_len, int num_kv_heads, i
         auto k_impl = kv.impl();
         auto o_impl = out.impl();
         o_impl->parents = {k_impl};
-        o_impl->backward_fn = [k_impl, o_impl, seq_len, num_heads, head_dim, repeat, d_model, kv_dim]() {
+        o_impl->backward_fn = [k_impl, o_impl = o_impl.get(), seq_len, num_heads, head_dim, repeat, d_model, kv_dim]() {
             k_impl->ensure_grad();
             for (int s = 0; s < seq_len; ++s) {
                 for (int h = 0; h < num_heads; ++h) {
@@ -131,11 +131,19 @@ bool TransformerLM::load_from_hf_dir(const std::string& dir_path) {
     LoadedModel lm;
     if (!load_pretrained_dir(dir_path, lm, false, true)) return false;
     config = lm.config;
-    if (config.num_key_value_heads <= 0) config.num_key_value_heads = config.num_attention_heads;
+    const int D = config.hidden_size, I = config.intermediate_size;
+    if (D % config.num_attention_heads || (D / config.num_attention_heads) % 2 ||
+        static_cast<size_t>(config.num_hidden_layers) > lm.weights.size() / 9) return false;
+    const int KV = D / config.num_attention_heads * config.num_key_value_heads;
+    auto matches = [](const Tensor* t, const std::vector<int64_t>& shape) {
+        return t && t->shape() == shape;
+    };
 
     std::string tok_path = (std::filesystem::path(dir_path) / "tokenizer.json").string();
+    has_bpe = false;
     if (std::filesystem::exists(tok_path)) {
         has_bpe = tokenizer.load(tok_path);
+        if (!has_bpe) return false;
     }
 
     auto find_w = [&](const std::string& k) -> Tensor* {
@@ -145,12 +153,13 @@ bool TransformerLM::load_from_hf_dir(const std::string& dir_path) {
 
     Tensor* emb = find_w("model.embed_tokens.weight");
     Tensor* fnorm = find_w("model.norm.weight");
-    if (!emb || !fnorm) return false;
+    if (!matches(emb, {config.vocab_size, D}) || !matches(fnorm, {D})) return false;
     embed_tokens = *emb;
     final_norm = *fnorm;
 
     Tensor* head = find_w("lm_head.weight");
     if (head) {
+        if (!matches(head, {config.vocab_size, D})) return false;
         lm_head = transpose_2d_persistent(*head);
         tied_embeddings = false;
     } else {
@@ -172,7 +181,13 @@ bool TransformerLM::load_from_hf_dir(const std::string& dir_path) {
         Tensor* wg = find_w(p + "mlp.gate_proj.weight");
         Tensor* wu = find_w(p + "mlp.up_proj.weight");
         Tensor* wd = find_w(p + "mlp.down_proj.weight");
-        if (!in_n || !po_n || !wq || !wk || !wv || !wo || !wg || !wu || !wd) return false;
+        if (!matches(in_n, {D}) || !matches(po_n, {D}) || !matches(wq, {D,D}) ||
+            !matches(wk, {KV,D}) || !matches(wv, {KV,D}) || !matches(wo, {D,D}) ||
+            !matches(wg, {I,D}) || !matches(wu, {I,D}) || !matches(wd, {D,I})) return false;
+        for (const auto& [name, width] : {std::pair{"q", D}, {"k", KV}, {"v", KV}}) {
+            auto* bias = find_w(p + "self_attn." + name + "_proj.bias");
+            if (bias && !matches(bias, {width})) return false;
+        }
 
         ly.input_norm = *in_n;
         ly.post_attn_norm = *po_n;
@@ -222,6 +237,7 @@ void TransformerLM::init_random(const ModelConfig& cfg, uint64_t seed) {
 }
 
 void TransformerLM::inject_lora(int rank, float alpha, uint64_t seed) {
+    if (rank <= 0 || !std::isfinite(alpha)) throw std::invalid_argument("Invalid LoRA rank or alpha");
     float sc = alpha / static_cast<float>(rank);
     for (size_t l = 0; l < layers.size(); ++l) {
         auto& ly = layers[l];
@@ -242,36 +258,25 @@ void TransformerLM::inject_lora(int rank, float alpha, uint64_t seed) {
     }
 }
 
-bool TransformerLM::save_lora(const std::string& safetensors_path) const {
+static std::unordered_map<std::string, Tensor> adapter_weights(const TransformerLM& lm) {
     std::unordered_map<std::string, Tensor> out;
-    for (size_t l = 0; l < layers.size(); ++l) {
+    for (size_t l = 0; l < lm.layers.size(); ++l) {
         std::string p = "layers." + std::to_string(l) + ".";
-        const auto& ly = layers[l];
+        const auto& ly = lm.layers[l];
         if (ly.lora_q.active) { out[p + "q.A"] = ly.lora_q.A; out[p + "q.B"] = ly.lora_q.B; }
         if (ly.lora_v.active) { out[p + "v.A"] = ly.lora_v.A; out[p + "v.B"] = ly.lora_v.B; }
         if (ly.lora_o.active) { out[p + "o.A"] = ly.lora_o.A; out[p + "o.B"] = ly.lora_o.B; }
     }
-    return io::save_safetensors(safetensors_path, out);
+    return out;
 }
 
-bool TransformerLM::load_lora(const std::string& safetensors_path) {
-    io::SafetensorsFile sf;
-    if (!sf.open(safetensors_path)) return false;
-    for (size_t l = 0; l < layers.size(); ++l) {
-        std::string p = "layers." + std::to_string(l) + ".";
-        auto& ly = layers[l];
-        auto copy_into = [&](const std::string& key, Tensor& dst) {
-            if (!sf.tensors.count(key)) return;
-            Tensor src = sf.load_tensor(key, false, false);
-            if (src.numel() == dst.numel()) {
-                std::memcpy(dst.data(), src.data(), dst.numel() * sizeof(float));
-            }
-        };
-        if (ly.lora_q.active) { copy_into(p + "q.A", ly.lora_q.A); copy_into(p + "q.B", ly.lora_q.B); }
-        if (ly.lora_v.active) { copy_into(p + "v.A", ly.lora_v.A); copy_into(p + "v.B", ly.lora_v.B); }
-        if (ly.lora_o.active) { copy_into(p + "o.A", ly.lora_o.A); copy_into(p + "o.B", ly.lora_o.B); }
-    }
-    return true;
+bool TransformerLM::save_lora(const std::string& path) const {
+    auto weights = adapter_weights(*this);
+    return !weights.empty() && io::save_safetensors(path, weights);
+}
+
+bool TransformerLM::load_lora(const std::string& path) {
+    return io::load_weights(path, adapter_weights(*this));
 }
 
 std::vector<Tensor> TransformerLM::lora_parameters() {
@@ -302,19 +307,21 @@ Tensor TransformerLM::forward_logits(const std::vector<int32_t>& token_ids) {
     const int KVH = config.num_key_value_heads;
     const int HD = D / H;
 
-    Tensor h = Tensor::empty({S, D}, embed_tokens.requires_grad(), false);
+    if (std::any_of(token_ids.begin(), token_ids.end(), [&](auto id) { return id < 0 || id >= config.vocab_size; }))
+        throw std::invalid_argument("Token outside the model vocabulary");
+    Tensor h = Tensor::empty({S, D}, is_grad_enabled() && embed_tokens.requires_grad(), false);
     for (int s = 0; s < S; ++s) {
         int id = std::max(0, std::min(config.vocab_size - 1, token_ids[static_cast<size_t>(s)]));
         std::memcpy(h.data() + static_cast<size_t>(s) * D,
                     embed_tokens.data() + static_cast<size_t>(id) * D,
                     static_cast<size_t>(D) * sizeof(float));
     }
-    if (embed_tokens.requires_grad()) {
+    if (h.requires_grad()) {
         auto e_impl = embed_tokens.impl();
         auto h_impl = h.impl();
         int V = config.vocab_size;
         h_impl->parents = {e_impl};
-        h_impl->backward_fn = [e_impl, h_impl, token_ids, S, D, V]() {
+        h_impl->backward_fn = [e_impl, h_impl = h_impl.get(), token_ids, S, D, V]() {
             e_impl->ensure_grad();
             for (int s = 0; s < S; ++s) {
                 int id = std::max(0, std::min(V - 1, token_ids[static_cast<size_t>(s)]));
@@ -383,6 +390,7 @@ std::vector<int32_t> TransformerLM::generate(const std::vector<int32_t>& prompt_
         }
         scratch_arena().restore(cp);
         seq.push_back(next_id);
+        if (next_id == config.eos_token_id) break;
     }
     return seq;
 }

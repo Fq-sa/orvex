@@ -1,11 +1,11 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel", "cmake>=3.20"]
+requires = ["setuptools>=77", "wheel", "cmake>=3.20"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "orvex-ai"
-version = "0.1.7"
-description = "Orvex — Zero-Copy C++20 Tensor Compiler, Causal FlashAttention & Training Runtime"
+version = "0.1.8"
+description = "Orvex C++20 tensor runtime with Python autograd and language model training tools"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.9"

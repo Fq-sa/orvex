@@ -216,6 +216,7 @@ extern "C" __global__ void orvex_gpu_cross_entropy_f32(
         __syncthreads();
     }
     float mx = sh[0];
+    __syncthreads();
     float lsm = 0.0f;
     for (int v = threadIdx.x; v < vocab; v += blockDim.x) lsm += expf(x[v] - mx);
     sh[threadIdx.x] = lsm;
@@ -225,7 +226,7 @@ extern "C" __global__ void orvex_gpu_cross_entropy_f32(
         __syncthreads();
     }
     float sm = sh[0];
-    if (threadIdx.x == 0) losses[r] = (mx + logf(sm)) - x[t];
+    if (threadIdx.x == 0) losses[r] = (mx - x[t]) + logf(sm);
     if (compute_grad && dlogits != nullptr) {
         float inv_s = 1.0f / sm;
         float inv_r = 1.0f / (float)rows;
@@ -314,7 +315,8 @@ static CudaRuntime& rt() {
 
 static bool compile_ptx_module(const char* src, CUmodule& out_mod) {
     auto& r = rt();
-    if (!r.nvrtcCreateProgram) return false;
+    if (!r.nvrtcCreateProgram || !r.nvrtcCompileProgram || !r.nvrtcGetPTXSize ||
+        !r.nvrtcGetPTX || !r.nvrtcDestroyProgram) return false;
     nvrtcProgram prog = nullptr;
     if (r.nvrtcCreateProgram(&prog, src, "orvex.cu", 0, nullptr, nullptr) != 0) return false;
     const char* opts[] = {"--use_fast_math"};
@@ -323,9 +325,9 @@ static bool compile_ptx_module(const char* src, CUmodule& out_mod) {
         return false;
     }
     size_t ptx_sz = 0;
-    r.nvrtcGetPTXSize(prog, &ptx_sz);
+    if (r.nvrtcGetPTXSize(prog, &ptx_sz) || !ptx_sz) { r.nvrtcDestroyProgram(&prog); return false; }
     std::vector<char> ptx(ptx_sz);
-    r.nvrtcGetPTX(prog, ptx.data());
+    if (r.nvrtcGetPTX(prog, ptx.data())) { r.nvrtcDestroyProgram(&prog); return false; }
     r.nvrtcDestroyProgram(&prog);
     return r.cuModuleLoadData(&out_mod, ptx.data()) == 0;
 }
@@ -353,7 +355,9 @@ bool initialize() {
     r.cuModuleGetFunction = reinterpret_cast<decltype(r.cuModuleGetFunction)>(dlsym(r.libcuda, "cuModuleGetFunction"));
     r.cuLaunchKernel = reinterpret_cast<decltype(r.cuLaunchKernel)>(dlsym(r.libcuda, "cuLaunchKernel"));
 
-    if (!r.cuInit || !r.cuDeviceGet || !r.cuCtxCreate || !r.cuMemAlloc || !r.cuLaunchKernel) return false;
+    if (!r.cuInit || !r.cuDeviceGet || !r.cuCtxCreate || !r.cuMemAlloc || !r.cuLaunchKernel ||
+        !r.cuMemFree || !r.cuCtxSynchronize || !r.cuModuleLoadData || !r.cuModuleGetFunction ||
+        !r.cuMemcpyHtoD || !r.cuMemcpyDtoH) return false;
     if (r.cuInit(0) != 0) return false;
     if (r.cuDeviceGet(&r.dev, 0) != 0) return false;
     if (r.cuCtxCreate(&r.ctx, 0, r.dev) != 0) return false;
@@ -380,8 +384,9 @@ bool initialize() {
             r.cuModuleGetFunction(&r.fn_adamw, r.builtin_mod, "orvex_gpu_adamw_f32");
         }
     }
-    r.ready = true;
-    return true;
+    r.ready = r.fn_gemm && r.fn_swiglu && r.fn_swiglu_bwd && r.fn_gelu && r.fn_layer_norm &&
+              r.fn_rope && r.fn_rms && r.fn_attn && r.fn_ce && r.fn_adamw;
+    return r.ready;
 }
 
 bool is_available() { return initialize(); }
@@ -416,6 +421,9 @@ bool copy_d2h(void* dst_host, const void* src_dev, size_t bytes) {
 bool compile_and_launch_jit(const KernelCodegen::GeneratedKernel& kernel,
                             const std::vector<void*>& dev_inputs,
                             void* dev_output, uint32_t num_elements) {
+    if (kernel.target != ORVX_BACKEND_CUDA || kernel.num_inputs != dev_inputs.size() ||
+        !dev_output || !num_elements) return false;
+    for (auto* input : dev_inputs) if (!input) return false;
     if (!initialize()) return false;
     auto& r = rt();
     CUfunction fn = nullptr;
@@ -585,7 +593,8 @@ static HipRuntime& hrt() {
 
 static bool compile_hip_module(const char* src, hipModule_t& out_mod) {
     auto& r = hrt();
-    if (!r.hiprtcCreateProgram) return false;
+    if (!r.hiprtcCreateProgram || !r.hiprtcCompileProgram || !r.hiprtcGetCodeSize ||
+        !r.hiprtcGetCode || !r.hiprtcDestroyProgram) return false;
     hiprtcProgram prog = nullptr;
     if (r.hiprtcCreateProgram(&prog, src, "orvex.hip", 0, nullptr, nullptr) != 0) return false;
     if (r.hiprtcCompileProgram(prog, 0, nullptr) != 0) {
@@ -593,9 +602,9 @@ static bool compile_hip_module(const char* src, hipModule_t& out_mod) {
         return false;
     }
     size_t sz = 0;
-    r.hiprtcGetCodeSize(prog, &sz);
+    if (r.hiprtcGetCodeSize(prog, &sz) || !sz) { r.hiprtcDestroyProgram(&prog); return false; }
     std::vector<char> code(sz);
-    r.hiprtcGetCode(prog, code.data());
+    if (r.hiprtcGetCode(prog, code.data())) { r.hiprtcDestroyProgram(&prog); return false; }
     r.hiprtcDestroyProgram(&prog);
     return r.hipModuleLoadData(&out_mod, code.data()) == 0;
 }
@@ -617,7 +626,8 @@ bool initialize() {
     r.hipModuleGetFunction = reinterpret_cast<decltype(r.hipModuleGetFunction)>(dlsym(r.libhip, "hipModuleGetFunction"));
     r.hipModuleLaunchKernel = reinterpret_cast<decltype(r.hipModuleLaunchKernel)>(dlsym(r.libhip, "hipModuleLaunchKernel"));
 
-    if (!r.hipMalloc || !r.hipMemcpy || !r.hipModuleLaunchKernel) return false;
+    if (!r.hipMalloc || !r.hipMemcpy || !r.hipModuleLaunchKernel ||
+        !r.hipFree || !r.hipDeviceSynchronize || !r.hipModuleLoadData || !r.hipModuleGetFunction) return false;
     if (r.hipInit && r.hipInit(0) != 0) return false;
 
     r.libhiprtc = dlopen("libhiprtc.so", RTLD_LAZY);
@@ -641,8 +651,9 @@ bool initialize() {
             r.hipModuleGetFunction(&r.fn_adamw, r.builtin_mod, "orvex_gpu_adamw_f32");
         }
     }
-    r.ready = true;
-    return true;
+    r.ready = r.fn_gemm && r.fn_swiglu && r.fn_swiglu_bwd && r.fn_gelu && r.fn_layer_norm &&
+              r.fn_rope && r.fn_rms && r.fn_attn && r.fn_ce && r.fn_adamw;
+    return r.ready;
 }
 
 bool is_available() { return initialize(); }
@@ -675,6 +686,9 @@ bool copy_d2h(void* dst_host, const void* src_dev, size_t bytes) {
 bool compile_and_launch_jit(const KernelCodegen::GeneratedKernel& kernel,
                             const std::vector<void*>& dev_inputs,
                             void* dev_output, uint32_t num_elements) {
+    if (kernel.target != ORVX_BACKEND_HIP || kernel.num_inputs != dev_inputs.size() ||
+        !dev_output || !num_elements) return false;
+    for (auto* input : dev_inputs) if (!input) return false;
     if (!initialize()) return false;
     auto& r = hrt();
     hipFunction_t fn = nullptr;

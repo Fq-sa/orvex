@@ -426,7 +426,7 @@ kernel void orvex_cross_entropy_f32(
     device float* dx = dlogits + row * p.vocab;
     int tgt = targets[row];
 
-    float local_max = -1e30f;
+    float local_max = -INFINITY;
     for (uint v = tid; v < p.vocab; v += tg_size) {
         local_max = max(local_max, x[v]);
     }
@@ -435,11 +435,12 @@ kernel void orvex_cross_entropy_f32(
     if ((tid & 31) == 0) sh[tid >> 5] = local_max;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint nsimds = (tg_size + 31) >> 5;
-    float mx = (tid < nsimds) ? sh[tid] : -1e30f;
+    float mx = (tid < nsimds) ? sh[tid] : -INFINITY;
     mx = simd_max(mx);
     if (tid == 0) sh[0] = mx;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float row_max = sh[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float local_sum = 0.0f;
     for (uint v = tid; v < p.vocab; v += tg_size) {
@@ -452,7 +453,7 @@ kernel void orvex_cross_entropy_f32(
     sm = simd_sum(sm);
     if (tid == 0) {
         sh[0] = sm;
-        row_losses[row] = (row_max + log(sm)) - x[tgt];
+        row_losses[row] = (row_max - x[tgt]) + log(sm);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1125,6 +1126,7 @@ kernel void orvex_grpo_loss_f32(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     float mx = sh[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float lsum = 0.0f;
     for (uint v = tid; v < p.vocab; v += tpg) lsum += exp(xr[v] - mx);
@@ -1135,9 +1137,9 @@ kernel void orvex_grpo_loss_f32(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     float sum_exp = sh[0];
-    float log_z = mx + log(sum_exp);
+    float log_z = log(sum_exp);
     int a = actions[row];
-    float logp = xr[a] - log_z;
+    float logp = (xr[a] - mx) - log_z;
     float raw_ratio_exp = logp - old_lp[row];
     bool ratio_clamped = (raw_ratio_exp < -10.0f || raw_ratio_exp > 10.0f);
     float ratio = exp(clamp(raw_ratio_exp, -10.0f, 10.0f));
@@ -1820,6 +1822,20 @@ MetalState& state() {
     return s;
 }
 
+// Reassociation can turn (maximum - target) + log(sum) into zero for
+// perfectly valid, large logits. Preserve the subtraction order in shaders.
+void configure_math(MTLCompileOptions* opts) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    if (@available(macOS 15.0, *)) {
+        opts.mathMode = MTLMathModeSafe;
+        return;
+    }
+#endif
+#if __MAC_OS_X_VERSION_MIN_REQUIRED < 150000
+    opts.fastMathEnabled = NO;
+#endif
+}
+
 id<MTLComputePipelineState> make_pso(id<MTLLibrary> lib, NSString* name) {
     NSError* err = nil;
     id<MTLFunction> fn = [lib newFunctionWithName:name];
@@ -1895,7 +1911,7 @@ bool initialize() {
         NSError* err = nil;
         NSString* src = [NSString stringWithUTF8String:kBuiltinMetalSource];
         MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
-        opts.mathMode = MTLMathModeFast;
+        configure_math(opts);
         st.builtin_lib = [st.device newLibraryWithSource:src options:opts error:&err];
         if (err || !st.builtin_lib) {
             std::fprintf(stderr, "Metal compile error: %s\n", [[err localizedDescription] UTF8String]);
@@ -1949,7 +1965,19 @@ bool initialize() {
         st.pso_conv2d_bwd_dw = make_pso(st.builtin_lib, @"orvex_conv2d_bwd_dw_f32");
         st.pso_conv2d_bwd_db = make_pso(st.builtin_lib, @"orvex_conv2d_bwd_db_f32");
 
-        st.available = (st.pso_rms != nil && st.pso_attn_fwd != nil && st.pso_ce != nil && st.pso_q4_gemm != nil);
+        st.available = st.queue &&
+            st.pso_rms && st.pso_rms_bwd_dx && st.pso_rms_bwd_dw && st.pso_swiglu &&
+            st.pso_swiglu_bwd && st.pso_attn_fwd && st.pso_attn_bwd_dq && st.pso_attn_bwd_dkv &&
+            st.pso_ce && st.pso_add && st.pso_add_inplace && st.pso_zero &&
+            st.pso_adamw && st.pso_q4_gemm && st.pso_q4_bwd_dx && st.pso_f32_to_f16 &&
+            st.pso_f16_to_f32 && st.pso_rope && st.pso_split_swiglu && st.pso_split_swiglu_bwd &&
+            st.pso_split_swiglu_f16 && st.pso_add_f16 && st.pso_gelu && st.pso_gelu_bwd &&
+            st.pso_relu && st.pso_relu_bwd && st.pso_scale && st.pso_scale_add &&
+            st.pso_sigmoid_mul && st.pso_sigmoid_mul_bwd && st.pso_layer_norm && st.pso_layer_norm_bwd_dx &&
+            st.pso_layer_norm_bwd_dgdb && st.pso_grpo && st.pso_q4_embed && st.pso_dn_conv &&
+            st.pso_dn_conv_bwd && st.pso_head_rms_rope && st.pso_head_rms_rope_bwd && st.pso_dn_fwd &&
+            st.pso_dn_bwd && st.pso_dn_reduce_qk && st.pso_conv2d && st.pso_conv2d_bwd_dx &&
+            st.pso_conv2d_bwd_dw && st.pso_conv2d_bwd_db;
     }
     return st.available;
 }
@@ -1965,7 +1993,7 @@ orvx_device_info_t device_info() {
     if (!is_available()) return info;
     @autoreleasepool {
         NSString* name = [state().device name];
-        std::snprintf(info.name, sizeof(info.name), "%s (Metal Unified)", [name UTF8String]);
+        std::snprintf(info.name, sizeof(info.name), "%s (Metal)", [name UTF8String]);
         info.memory_bytes = [state().device recommendedMaxWorkingSetSize];
         info.zero_copy = [state().device hasUnifiedMemory] ? 1 : 0;
     }
@@ -2014,6 +2042,10 @@ bool compile_and_dispatch_jit(const KernelCodegen::GeneratedKernel& kernel,
                               const std::vector<orvx_buffer_t>& inputs,
                               const orvx_buffer_t& output,
                               size_t num_elements) {
+    if (kernel.target != ORVX_BACKEND_METAL || kernel.num_inputs != inputs.size() ||
+        !num_elements || num_elements > UINT32_MAX || output.size_bytes < num_elements * sizeof(float)) return false;
+    for (const auto& input : inputs)
+        if (input.size_bytes < num_elements * sizeof(float)) return false;
     if (!is_available()) return false;
     auto& st = state();
     id<MTLComputePipelineState> pso = nil;
@@ -2026,7 +2058,7 @@ bool compile_and_dispatch_jit(const KernelCodegen::GeneratedKernel& kernel,
             NSError* err = nil;
             NSString* src = [NSString stringWithUTF8String:kernel.source_code.c_str()];
             MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
-            opts.mathMode = MTLMathModeFast;
+            configure_math(opts);
             id<MTLLibrary> lib = [st.device newLibraryWithSource:src options:opts error:&err];
             if (err || !lib) return false;
             NSString* fn_name = [NSString stringWithUTF8String:kernel.kernel_name.c_str()];

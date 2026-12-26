@@ -18,6 +18,7 @@ struct ModelConfig {
     int num_hidden_layers = 24;
     int num_attention_heads = 16;
     int num_key_value_heads = 16;
+    int eos_token_id = -1;
     int vocab_size = 32000;
     float rms_norm_eps = 1e-6f;
     float rope_theta = 10000.0f;
@@ -36,6 +37,8 @@ public:
     size_t vocab_size() const { return id_to_token_.size(); }
 
 private:
+    bool byte_level_ = false;
+    std::unordered_map<std::string, int32_t> special_;
     std::unordered_map<std::string, int32_t> token_to_id_;
     std::unordered_map<int32_t, std::string> id_to_token_;
     std::unordered_map<std::string, int> merge_ranks_;

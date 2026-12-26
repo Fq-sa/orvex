@@ -4,10 +4,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <stdexcept>
 
 namespace orvex {
 
 static size_t align_up(size_t n, size_t align) {
+    if (n > SIZE_MAX - (align - 1)) throw std::bad_alloc();
     return (n + align - 1) & ~(align - 1);
 }
 
@@ -49,12 +51,15 @@ void UnifiedArena::add_slab(size_t min_bytes) {
 
 orvx_buffer_t UnifiedArena::allocate(size_t bytes, size_t align) {
     if (bytes == 0) bytes = 64;
+    if (align == 0 || (align & (align - 1)) || align > kPageAlignment)
+        throw std::invalid_argument("Arena alignment must be a power of two up to 16 KiB");
     if (align < 64) align = 64;
+    if (bytes > SIZE_MAX - align) throw std::bad_alloc();
 
     while (true) {
         Slab& cur = slabs_[active_slab_];
         size_t aligned_off = align_up(cur.offset, align);
-        if (aligned_off + bytes <= cur.capacity) {
+        if (aligned_off <= cur.capacity && bytes <= cur.capacity - aligned_off) {
             cur.offset = aligned_off + bytes;
             orvx_buffer_t buf{};
             buf.host_ptr = static_cast<uint8_t*>(cur.base) + aligned_off;
@@ -80,16 +85,15 @@ UnifiedArena::Checkpoint UnifiedArena::save() const {
 }
 
 void UnifiedArena::restore(Checkpoint cp) {
+    if (cp.slab_index >= slabs_.size() || cp.offset > slabs_[cp.slab_index].capacity)
+        throw std::invalid_argument("Invalid arena checkpoint");
+    // allocate() clears a later slab on entry, so restore never needs to scan it.
     active_slab_ = cp.slab_index;
     slabs_[active_slab_].offset = cp.offset;
-    for (size_t i = active_slab_ + 1; i < slabs_.size(); ++i) {
-        slabs_[i].offset = 0;
-    }
 }
 
 void UnifiedArena::reset() {
-    active_slab_ = 0;
-    for (auto& s : slabs_) s.offset = 0;
+    restore({0, 0});
 }
 
 size_t UnifiedArena::bytes_used() const {

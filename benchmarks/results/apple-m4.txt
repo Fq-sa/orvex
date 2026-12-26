@@ -1,0 +1,122 @@
+Orvex | Local measurements, unpublished working tree based on 97a86a4
+Apple M4, 16 GiB, macOS 27.2.1 arm64, Apple Clang 21.0.0
+Release build, ORVEX_PORTABLE=ON, ORVEX_METAL=ON
+Peak RSS is process resident memory reported by getrusage(RUSAGE_SELF).
+Each command starts a separate process. No baseline from another framework was measured.
+
+1. ./build/orvex-speed
+GEMM uses square matrices. The MLP has hidden width 1024, intermediate width
+4096 and 24 residual blocks. No attention, backward pass or optimizer is timed.
+
+device=Apple M4 (Metal) GEMM=2048x2048 warmup=1 samples=11
+FP32 median_ms=7.227 GFLOP/s=2377.192
+FP16 median_ms=6.538 GFLOP/s=2627.494
+FP16 residual SwiGLU MLP forward only (24 layers, 1024 rows, 302M weights) warmup=1 samples=7 median_ms=237.002
+process_peak_rss_MiB=670.656
+
+2. Local Qwen3.5-4B text weights, already converted to Orvex group-64 Q4.
+   Weights and data are external to the repository. Each split contains one
+   local example. Token counts below include the prompt and exclude the length field.
+   split                tokens  prompt
+   cp_train                 47       0
+   sft_train                96      20
+   rl_train                 52      35
+   val_arabic               96      36
+   val_english_replay       48      20
+
+orvex-qwen35 --model-dir "$Q4_DIR" --data-dir "$TOKEN_DIR" --rank 2 \
+  --cp-steps 1 --sft-steps 1 --rl-steps 1 --group-size 4 --rollout-length 4 \
+  --save-lora build/verified-qwen35.safetensors
+
+====================================================================
+  ORVEX QWEN3.5-4B TEXT QLoRA
+====================================================================
+  Loaded Qwen3.5-4B Q4 (32L: 24 DeltaNet + 8 FullAttn) in 1.16s | Peak RSS=2150.38 MiB
+  Datasets: CP=1 | SFT=1 | RL=1 | val_arabic=1 | val_english_replay=1
+  [BASELINE] val_arabic_loss=3.1059 val_english_replay_loss=1.3719
+  Injected QLoRA (rank=2, alpha=2, 192 tensors, 1.8678M trainable params, base INT4 frozen)
+
+--- STAGE 1: CONTINUED PRETRAINING ---
+  [CP Step  1/1] loss=3.0625 | gnorm=0.91 | tok/s=8.5 | Peak RSS=2640.1 MiB
+  [AFTER CP] val_arabic_loss=3.1058 val_english_replay_loss=1.3719
+
+--- STAGE 2: SUPERVISED FINE-TUNING (PROMPT MASKED) ---
+  [SFT Step  1/1] loss=2.3565 | gnorm=1.29 | tok/s=6.5 | Peak RSS=4161.1 MiB
+  [AFTER SFT] val_arabic_loss=3.1058 val_english_replay_loss=1.3718
+
+--- STAGE 3: GRPO (matching generated tokens against reference answers) ---
+  [GRPO Step  1/1] reward=0.0000 | grpo_loss=0.0000 | kl=0.0000 | updates=0 | gnorm=0.00 | Peak RSS=4161.1 MiB
+  [AFTER RL] val_arabic_loss=3.1058 val_english_replay_loss=1.3718
+  Saved LoRA adapter to build/verified-qwen35.safetensors
+====================================================================
+
+The four sampled continuations all scored zero. No optimizer update was applied
+for GRPO. This peak does not cover a GRPO backward pass on the 4B model.
+
+3. Reload the saved adapter, evaluate the same two records and take one SFT step.
+
+orvex-qwen35 --model-dir "$Q4_DIR" --data-dir "$TOKEN_DIR" --rank 2 \
+  --resume build/verified-qwen35.safetensors --cp-steps 0 --sft-steps 1 --rl-steps 0 \
+  --save-lora build/resumed-qwen35.safetensors
+
+====================================================================
+  ORVEX QWEN3.5-4B TEXT QLoRA
+====================================================================
+  Loaded Qwen3.5-4B Q4 (32L: 24 DeltaNet + 8 FullAttn) in 1.43s | Peak RSS=2150.28 MiB
+  Datasets: CP=0 | SFT=1 | RL=0 | val_arabic=1 | val_english_replay=1
+  [BASELINE] val_arabic_loss=3.1058 val_english_replay_loss=1.3718
+  Injected QLoRA (rank=2, alpha=2, 192 tensors, 1.8678M trainable params, base INT4 frozen)
+
+--- STAGE 2: SUPERVISED FINE-TUNING (PROMPT MASKED) ---
+  [SFT Step  1/1] loss=2.3559 | gnorm=1.30 | tok/s=6.6 | Peak RSS=3728.2 MiB
+  [AFTER SFT] val_arabic_loss=3.1057 val_english_replay_loss=1.3718
+  Saved LoRA adapter to build/resumed-qwen35.safetensors
+====================================================================
+
+4. GRPO control with two short examples provided in benchmarks/examples/rl_train.jsonl
+
+This is a separate rank-2 run from a fresh adapter. It omits CP, SFT and
+validation. Set Q4_DIR to a local Orvex Q4 directory with tokenizer.json
+and install NumPy and tokenizers. Use a fresh output path for the token file.
+
+python3 scripts/prepare_qwen35.py examples benchmarks/examples/rl_train.jsonl \
+  build/rl-demo/rl_train.tok --tokenizer "$Q4_DIR/tokenizer.json"
+./build/orvex-qwen35 --model-dir "$Q4_DIR" --data-dir build/rl-demo \
+  --save-lora build/rl-demo.safetensors --rank 2 --cp-steps 0 --sft-steps 0 \
+  --rl-steps 2 --group-size 4 --rollout-length 2
+
+====================================================================
+  ORVEX QWEN3.5-4B TEXT QLoRA
+====================================================================
+  Loaded Qwen3.5-4B Q4 (32L: 24 DeltaNet + 8 FullAttn) in 0.59s | Peak RSS=2150.41 MiB
+  Datasets: CP=0 | SFT=0 | RL=2 | val_arabic=0 | val_english_replay=0
+  Injected QLoRA (rank=2, alpha=2, 192 tensors, 1.87M trainable params, base INT4 frozen)
+
+--- STAGE 3: GRPO (matching generated tokens against reference answers) ---
+  [GRPO Step  1/2] reward=0.5000 | grpo_loss=-0.00494313 | kl=1.84029e-05 | updates=2 | gnorm=1.05995 | Peak RSS=2317.9 MiB
+  [GRPO Step  2/2] reward=0.0000 | grpo_loss=3.12924e-08 | kl=3.12924e-07 | updates=2 | gnorm=0.000123158 | Peak RSS=2336.8 MiB
+  Saved LoRA adapter to build/rl-demo.safetensors
+====================================================================
+
+The English group had different sampled rewards. The Arabic group had no
+token matches. At step 2 the policy already differed from the frozen reference,
+so the KL term still had a nonzero gradient. Each group used two optimizer
+updates. The two rewards refer to different prompts and do not form a learning
+curve. As a persistence check, all 96 B tensors initialized to zero had finite,
+nonzero entries in the saved adapter. To repeat that check, run
+
+python3 - <<'PY'
+import json
+import numpy as np
+
+with open("build/rl-demo.safetensors", "rb") as file:
+    header = json.loads(file.read(int.from_bytes(file.read(8), "little")))
+    payload = file.read()
+matrices = []
+for name, meta in header.items():
+    if name.endswith(".B"):
+        first, last = meta["data_offsets"]
+        matrices.append(np.frombuffer(payload[first:last], dtype="<f4"))
+assert len(matrices) == 96
+assert all(np.isfinite(m).all() and np.any(m != 0) for m in matrices)
+PY

@@ -1,3 +1,4 @@
+#include "test_directory.hpp"
 #include "orvex/distributed.hpp"
 #include "orvex/hf_loader.hpp"
 #include "orvex/io.hpp"
@@ -40,6 +41,7 @@ static void seed_sum_sq_grad(Tensor& t) {
 }
 
 int main() {
+    TestDirectory tmp;
     RooflineRouter::set_policy(ORVX_BACKEND_CPU);
     std::cout << "=== ORVEX 1 — ECOSYSTEM, DISTRIBUTED & MULTIMODAL AUDIT ===\n";
 
@@ -47,7 +49,7 @@ int main() {
         Tensor w1 = Tensor::randn({32, 64}, 1, 0.5f, false, true);
         Tensor w2 = Tensor::randn({8, 4, 3, 3}, 2, 0.5f, false, true);
         std::unordered_map<std::string, Tensor> out_map = {{"layer.weight", w1}, {"conv.weight", w2}};
-        std::string path = "/tmp/orvex_roundtrip.safetensors";
+        std::string path = tmp.path + "/orvex_roundtrip.safetensors";
         bool saved = io::save_safetensors(path, out_map);
 
         io::SafetensorsFile sf;
@@ -82,7 +84,7 @@ int main() {
                 dist::ProcessGroup pg;
                 if (!pg.init(r, W, "127.0.0.1", base_port)) return;
                 if (!pg.all_reduce_avg(bufs[r].data(), N)) return;
-                pg.barrier();
+                if (!pg.barrier()) return;
                 double mx = 0.0;
                 for (size_t i = 0; i < N; ++i) {
                     mx = std::max(mx, std::fabs(static_cast<double>(bufs[r][i]) - expected[i]));
@@ -213,7 +215,7 @@ int main() {
     }
 
     {
-        std::string hf_dir = "/tmp/orvex_hf_test";
+        std::string hf_dir = tmp.path + "/orvex_hf_test";
         std::filesystem::create_directories(hf_dir);
         {
             std::ofstream cf(hf_dir + "/config.json");
@@ -258,8 +260,8 @@ int main() {
             eln = std::max(eln, std::fabs(static_cast<double>(ln_c.data()[i]) - ln_m.data()[i]));
             ege = std::max(ege, std::fabs(static_cast<double>(ge_c.data()[i]) - ge_m.data()[i]));
         }
-        check("Metal 4 GPU LayerNorm vs CPU", eln, 1e-5);
-        check("Metal 4 GPU GELU vs CPU", ege, 1e-5);
+        check("Metal GPU LayerNorm vs CPU", eln, 1e-5);
+        check("Metal GPU GELU vs CPU", ege, 1e-5);
     }
 
     std::cout << "SUMMARY: " << g_pass << " PASSED, " << g_fail << " FAILED\n";

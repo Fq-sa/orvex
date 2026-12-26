@@ -5,3 +5,7 @@ build/
 __pycache__/
 *.egg-info/
 .DS_Store
+dist/
+.venv/
+*.safetensors
+*.orvxq4

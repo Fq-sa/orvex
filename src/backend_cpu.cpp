@@ -1,4 +1,5 @@
 #include "orvex/backends.hpp"
+#include <unistd.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -11,7 +12,6 @@
 #include <sys/sysctl.h>
 #else
 #include <dlfcn.h>
-#include <unistd.h>
 #endif
 
 #if defined(__aarch64__)
@@ -24,13 +24,13 @@ namespace cpu {
 orvx_device_info_t device_info() {
     orvx_device_info_t info{};
     info.backend = ORVX_BACKEND_CPU;
-#if defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__)
     char brand[128]{};
     size_t blen = sizeof(brand);
     if (sysctlbyname("machdep.cpu.brand_string", brand, &blen, nullptr, 0) == 0 && brand[0]) {
-        std::snprintf(info.name, sizeof(info.name), "%s (NEON + AMX)", brand);
+        std::snprintf(info.name, sizeof(info.name), "%s (Accelerate)", brand);
     } else {
-        std::snprintf(info.name, sizeof(info.name), "Apple Silicon NEON + AMX");
+        std::snprintf(info.name, sizeof(info.name), "Apple Accelerate");
     }
     uint64_t mem = 0;
     size_t mlen = sizeof(mem);
@@ -370,9 +370,9 @@ void cross_entropy_f32(const float* logits, const int32_t* targets,
         for (int v = 0; v < vocab_size; ++v) {
             sum_exp += std::exp(static_cast<double>(row[v] - max_v));
         }
-        double log_sum = static_cast<double>(max_v) + std::log(sum_exp);
+        double log_sum = std::log(sum_exp);
         int t = targets[r];
-        total_loss += (log_sum - static_cast<double>(row[t]));
+        total_loss += log_sum + (static_cast<double>(max_v) - row[t]);
         if (dlogits) {
             float* drow = dlogits + static_cast<size_t>(r) * vocab_size;
             double inv_sum = 1.0 / sum_exp;
@@ -444,9 +444,9 @@ void grpo_loss_f32(const float* policy_logits, const float* old_logprobs,
         for (int v = 0; v < vocab_size; ++v) {
             sum_exp += std::exp(static_cast<double>(row[v] - max_v));
         }
-        double log_z = static_cast<double>(max_v) + std::log(sum_exp);
+        double log_z = std::log(sum_exp);
         int a = actions[r];
-        double logp = static_cast<double>(row[a]) - log_z;
+        double logp = (static_cast<double>(row[a]) - max_v) - log_z;
         double old_lp = static_cast<double>(old_logprobs[r]);
         double ref_lp = static_cast<double>(ref_logprobs[r]);
         double adv = static_cast<double>(advantages[r]);

@@ -1,5 +1,7 @@
 #include "orvex/graph.hpp"
 #include <chrono>
+#include <limits>
+#include <stdexcept>
 #include <cstring>
 #include <functional>
 #include <iomanip>
@@ -103,6 +105,15 @@ uint32_t EGraphIR::add_const(float val, const std::vector<int64_t>& shape) {
 
 uint32_t EGraphIR::add_op(OpKind op, const std::vector<uint32_t>& inputs,
                           const std::vector<int64_t>& shape, float scalar) {
+    for (auto id : inputs) {
+        if (id >= nodes_.size()) throw std::out_of_range("Invalid IR input");
+    }
+    if (is_elementwise(op)) {
+        const size_t arity = op == OpKind::FusedSwiGLUAdd ? 3 :
+            (op == OpKind::Add || op == OpKind::Sub || op == OpKind::Mul ||
+             op == OpKind::Div || op == OpKind::FusedSwiGLU) ? 2 : 1;
+        if (inputs.size() != arity) throw std::invalid_argument("Wrong elementwise arity");
+    }
     std::vector<uint32_t> canon_in = inputs;
     if ((op == OpKind::Add || op == OpKind::Mul) && canon_in.size() == 2 && canon_in[0] > canon_in[1]) {
         std::swap(canon_in[0], canon_in[1]);
@@ -133,7 +144,7 @@ uint32_t EGraphIR::optimize(uint32_t root_id, RewriteStats* out_stats) {
     std::unordered_set<uint32_t> visited;
     std::function<void(uint32_t)> count_reachable = [&](uint32_t id) {
         if (!visited.insert(id).second) return;
-        for (uint32_t in : nodes_[id].inputs) count_reachable(in);
+        for (uint32_t in : nodes_.at(id).inputs) count_reachable(in);
     };
     count_reachable(root_id);
     stats.original_nodes = visited.size();
@@ -143,7 +154,7 @@ uint32_t EGraphIR::optimize(uint32_t root_id, RewriteStats* out_stats) {
         auto it = memo.find(id);
         if (it != memo.end()) return it->second;
 
-        IRNode cur = nodes_[id];
+        IRNode cur = nodes_.at(id);
         if (cur.op == OpKind::Input || cur.op == OpKind::Const) {
             return memo[id] = id;
         }
@@ -245,7 +256,7 @@ std::string KernelCodegen::emit_expr(
     const IRNode& n = ir.node(node_id);
     if (n.op == OpKind::Const) {
         std::ostringstream ss;
-        ss << std::fixed << std::setprecision(6) << n.scalar;
+        ss << std::scientific << std::setprecision(std::numeric_limits<float>::max_digits10) << n.scalar;
         if (target != ORVX_BACKEND_WGSL) ss << "f";
         return ss.str();
     }
@@ -286,28 +297,35 @@ std::string KernelCodegen::emit_expr(
             return "((((" + a + ") / (" + one + " + exp(-(" + a + ")))) * (" + b + ")) + (" + c + "))";
         }
         default:
-            return "0.0f";
+            throw std::invalid_argument("Unsupported operation in elementwise kernel");
     }
 }
 
 KernelCodegen::GeneratedKernel KernelCodegen::emit_fused_elementwise(
     const EGraphIR& ir, uint32_t fused_node_id, orvx_backend_t target) {
+    if (target < ORVX_BACKEND_METAL || target > ORVX_BACKEND_WGSL)
+        throw std::invalid_argument("Unsupported kernel target");
     const IRNode& node = ir.node(fused_node_id);
     const auto& ext_in = node.external_inputs.empty() ? node.inputs : node.external_inputs;
     GeneratedKernel gk;
     gk.target = target;
-    gk.cache_key = node.structural_hash;
     gk.num_inputs = ext_in.size();
-
-    std::ostringstream name_ss;
-    name_ss << "orvex_fused_" << std::hex << (node.structural_hash & 0xFFFFFFFFULL);
-    gk.kernel_name = name_ss.str();
 
     std::unordered_map<uint32_t, std::string> vars;
     for (size_t i = 0; i < ext_in.size(); ++i) vars[ext_in[i]] = "v" + std::to_string(i);
 
     uint32_t root_sub = node.fused_subgraph.empty() ? fused_node_id : node.fused_subgraph.back();
     std::string body_expr = emit_expr(ir, root_sub, vars, target);
+
+    // Node IDs are local to one IR. Include the expression and target so
+    // separately built graphs cannot silently reuse a different program.
+    uint64_t key = fnv1a_mix(14695981039346656037ULL, target);
+    key = fnv1a_mix(key, ext_in.size());
+    for (unsigned char c : body_expr) key = fnv1a_mix(key, c);
+    gk.cache_key = key;
+    std::ostringstream name_ss;
+    name_ss << "orvex_fused_" << std::hex << key;
+    gk.kernel_name = name_ss.str();
 
     std::ostringstream src;
     if (target == ORVX_BACKEND_METAL) {

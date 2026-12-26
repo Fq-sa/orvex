@@ -1,3 +1,4 @@
+#include "test_directory.hpp"
 #include "orvex/arena.hpp"
 #include "orvex/backends.hpp"
 #include "orvex/tensor.hpp"
@@ -50,8 +51,9 @@ static std::vector<int32_t> load_large_corpus() {
         "src/arena.cpp", "src/graph.cpp", "src/tensor.cpp"
     };
     for (const auto& f : files) {
-        std::ifstream ifs(f, std::ios::binary);
-        if (ifs) {
+        std::ifstream ifs(std::string(ORVEX_SOURCE_DIR) + "/" + f, std::ios::binary);
+        if (!ifs) throw std::runtime_error("Missing audit corpus file " + f);
+        {
             std::string s((std::istreambuf_iterator<char>(ifs)), {});
             combined += s + "\n";
         }
@@ -60,7 +62,8 @@ static std::vector<int32_t> load_large_corpus() {
     return tok.encode(combined);
 }
 
-int main() {
+int main() try {
+    TestDirectory tmp;
     metal::initialize();
     int passed = 0, failed = 0;
     auto report = [&](const char* name, bool ok, const std::string& detail) {
@@ -78,6 +81,10 @@ int main() {
         size_t split = (total_tok * 85) / 100;
         constexpr int kLayers = 4, kD = 256, kHeads = 4, kFF = 1024, kVocab = 256, kRank = 16, kSeq = 128;
 
+        if (split <= kSeq + 1 || total_tok - split <= kSeq) {
+            std::cerr << "Quality audit needs the source corpus in " << ORVEX_SOURCE_DIR << "\n";
+            return 1;
+        }
         struct L { Tensor r1, wq, wk, wv, wo, r2, wgu, wd, aq, bq, av, bv, agu, bgu, ad, bd; };
         std::vector<L> layers(kLayers);
         std::vector<Tensor> trainable;
@@ -179,6 +186,7 @@ int main() {
             if ((s + 1) % 100 == 0) {
                 float vl = 0, t1 = 0, t5 = 0;
                 eval_unseen(vl, t1, t5);
+                if (!std::isfinite(vl)) nan_free = false;
                 if (vl < best_val_loss) { best_val_loss = vl; best_top1 = t1; best_top5 = t5; }
                 for (const auto& p : trainable) {
                     if (!all_finite(p.data(), p.numel())) nan_free = false;
@@ -191,7 +199,7 @@ int main() {
             }
         }
 
-        report("500-Step Unseen Validation Generalization",
+        report("500-Step Held-Out Byte Window",
                best_val_loss < val_loss_0 - 1.5f && best_top5 > top5_0 + 20.0f,
                "ValLoss " + std::to_string(val_loss_0).substr(0,4) + "->" + std::to_string(best_val_loss).substr(0,4) +
                " | Top1 " + std::to_string(top1_0).substr(0,4) + "%->" + std::to_string(best_top1).substr(0,4) +
@@ -200,7 +208,7 @@ int main() {
                nan_free && max_wnorm < 500.0,
                "all_finite=" + std::string(nan_free ? "YES" : "NO") + ", max_L2=" + std::to_string(max_wnorm).substr(0,5));
 
-        std::string ckpt = "/tmp/orvex_test_ckpt.orvex";
+        std::string ckpt = tmp.path + "/orvex_test_ckpt.orvex";
         {
             std::ofstream ofs(ckpt, std::ios::binary);
             uint32_t cnt = static_cast<uint32_t>(trainable.size());
@@ -226,12 +234,14 @@ int main() {
         }
         float loss_after = 0, t1a = 0, t5a = 0;
         eval_unseen(loss_after, t1a, t5a);
-        report("Checkpoint Save & Reload Bit-Exactness",
+        report("Equal Loss After Weight Reload",
                std::fabs(loss_before - loss_after) == 0.0f,
                "diff=" + std::to_string(std::fabs(loss_before - loss_after)));
     }
 
-    {
+    if (!metal::is_available()) std::cout << "  [SKIP] Metal accuracy and gradient parity (no device)\n";
+#if defined(__APPLE__)
+    if (metal::is_available()) {
         NoGradGuard ng;
         constexpr int M = 64, N = 256, K = 256;
         Tensor A = Tensor::randn({M, K}, 500, 0.1f);
@@ -270,7 +280,8 @@ int main() {
                "max_err=" + std::to_string(max_e).substr(0,8) + ", mean_err=" + std::to_string(mean_e).substr(0,8));
     }
 
-    {
+#endif
+    if (metal::is_available()) {
         constexpr int kLayers = 8, kD = 64, kH = 4, kFF = 128, kS = 16, kV = 32;
         struct L { Tensor r1, wq, wk, wv, wo, r2, wgu, wd; };
         std::vector<L> Lc(kLayers), Lm(kLayers);
@@ -336,4 +347,7 @@ int main() {
     std::cout << "  DEEP QUALITY AUDIT SUMMARY: " << passed << " PASSED, " << failed << " FAILED\n";
     std::cout << "========================================================================\n";
     return failed == 0 ? 0 : 1;
+} catch (const std::exception& e) {
+    std::cerr << e.what() << "\n";
+    return 1;
 }

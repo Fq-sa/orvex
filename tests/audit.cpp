@@ -28,13 +28,15 @@ static double max_diff(const float* a, const float* b, size_t n) {
     double m = 0.0;
     for (size_t i = 0; i < n; ++i) {
         double d = std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i]));
+        if (!std::isfinite(d)) return INFINITY;
         if (d > m) m = d;
     }
     return m;
 }
 
 int main() {
-    metal::initialize();
+    const bool has_metal = metal::initialize();
+    if (!has_metal) std::cout << "[SKIP] Metal comparisons and JIT (no device)\n";
     std::cout << "=== ORVEX NUMERICAL & GRADIENT AUDIT ===\n";
 
     {
@@ -57,19 +59,21 @@ int main() {
         std::vector<float> dk_ref(K.grad(), K.grad() + S * DM);
         std::vector<float> dv_ref(V.grad(), V.grad() + S * DM);
 
-        RooflineRouter::set_policy(ORVX_BACKEND_METAL);
-        Q.zero_grad(); K.zero_grad(); V.zero_grad();
-        metal::begin_graph();
-        Tensor o_m = causal_attention(Q, K, V, H);
-        Tensor l_m = matmul(o_m, W);
-        cross_entropy(l_m, tgt).backward();
-        metal::end_graph_and_sync();
+        if (has_metal) {
+            RooflineRouter::set_policy(ORVX_BACKEND_METAL);
+            Q.zero_grad(); K.zero_grad(); V.zero_grad();
+            metal::begin_graph();
+            Tensor o_m = causal_attention(Q, K, V, H);
+            Tensor l_m = matmul(o_m, W);
+            cross_entropy(l_m, tgt).backward();
+            metal::end_graph_and_sync();
 
-        check("Causal FlashAttention Forward (Metal vs CPU)", max_diff(o_m.data(), o_ref.data(), S * DM), 1e-5);
-        check("Causal FlashAttention Backward dQ (Metal vs CPU)", max_diff(Q.grad(), dq_ref.data(), S * DM), 1e-4);
-        check("Causal FlashAttention Backward dK (Metal vs CPU)", max_diff(K.grad(), dk_ref.data(), S * DM), 1e-4);
-        check("Causal FlashAttention Backward dV (Metal vs CPU)", max_diff(V.grad(), dv_ref.data(), S * DM), 1e-4);
+            check("Causal FlashAttention Forward (Metal vs CPU)", max_diff(o_m.data(), o_ref.data(), S * DM), 1e-5);
+            check("Causal FlashAttention Backward dQ (Metal vs CPU)", max_diff(Q.grad(), dq_ref.data(), S * DM), 1e-4);
+            check("Causal FlashAttention Backward dK (Metal vs CPU)", max_diff(K.grad(), dk_ref.data(), S * DM), 1e-4);
+            check("Causal FlashAttention Backward dV (Metal vs CPU)", max_diff(V.grad(), dv_ref.data(), S * DM), 1e-4);
 
+        }
         double eps = 1e-3, fd_q = 0.0, fd_k = 0.0, fd_v = 0.0;
         auto eval_ce = [&]() {
             NoGradGuard ng;
@@ -104,7 +108,7 @@ int main() {
         check("Causal FlashAttention dV vs Finite-Diff", fd_v, 1e-3);
     }
 
-    {
+    if (has_metal) {
         constexpr int R = 16, V = 64;
         Tensor L = Tensor::randn({R, V}, 10, 1.0f, true);
         std::vector<int32_t> tgt(R);
@@ -124,7 +128,7 @@ int main() {
         check("CrossEntropy dLogits (Metal vs CPU)", max_diff(L.grad(), dl_c.data(), R * V), 1e-5);
     }
 
-    {
+    if (has_metal) {
         constexpr int M = 8, N = 32, K = 64;
         NoGradGuard ng;
         Tensor X = Tensor::randn({M, K}, 60, 0.5f);
@@ -170,7 +174,7 @@ int main() {
         check("SIMD INT4 Q4 Backward dX (Metal vs FP64)", max_diff(dX_q4.data(), ref_dx.data(), M * K), 1e-4);
     }
 
-    {
+    if (has_metal) {
         constexpr int N = 1024;
         NoGradGuard ng;
         EGraphIR ir;
@@ -184,7 +188,7 @@ int main() {
         Tensor u = Tensor::randn({N}, 51, 1.0f);
         Tensor r = Tensor::randn({N}, 52, 1.0f);
         Tensor out = Tensor::empty({N});
-        metal::compile_and_dispatch_jit(msl, {g.buffer(), u.buffer(), r.buffer()}, out.buffer(), N);
+        if (!metal::compile_and_dispatch_jit(msl, {g.buffer(), u.buffer(), r.buffer()}, out.buffer(), N)) return 1;
         std::vector<float> ref(N);
         for (int i = 0; i < N; ++i) {
             double gv = g.data()[i], uv = u.data()[i], rv = r.data()[i];
@@ -249,7 +253,7 @@ int main() {
         check("GRPO Clipped+KL Backward vs Finite-Diff", fd_err, 5e-4);
     }
 
-    {
+    if (has_metal) {
         constexpr int S = 8, H = 4, D = 16, DM = H * D;
         Tensor X = Tensor::randn({S, DM}, 90, 0.5f, true);
         Tensor W = Tensor::randn({DM, 8}, 91, 0.3f, false);
@@ -273,7 +277,7 @@ int main() {
         check("GPU RoPE Backward (Metal vs CPU)", max_diff(X.grad(), dx_c.data(), S * DM), 1e-5);
     }
 
-    {
+    if (has_metal) {
         constexpr int R = 16, H = 64;
         Tensor GU = Tensor::randn({R, H * 2}, 95, 0.6f, true);
         Tensor W = Tensor::randn({H, 8}, 96, 0.2f, false);

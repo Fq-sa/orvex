@@ -2,6 +2,9 @@
 #include "orvex/backends.hpp"
 #include <arpa/inet.h>
 #include <chrono>
+#include <cerrno>
+#include <poll.h>
+#include <stdexcept>
 #include <cmath>
 #include <cstring>
 #include <netinet/in.h>
@@ -23,14 +26,14 @@ void ProcessGroup::shutdown() {
     initialized_ = false;
 }
 
-static int create_listener(int port) {
+static int create_listener(int port, bool local) {
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     int opt = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_addr.s_addr = htonl(local ? INADDR_LOOPBACK : INADDR_ANY);
     addr.sin_port = htons(static_cast<uint16_t>(port));
     if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
         ::close(fd);
@@ -47,13 +50,16 @@ static int connect_retry(const std::string& host, int port, int max_retries = 10
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(static_cast<uint16_t>(port));
-    inet_pton(AF_INET, host.c_str(), &addr.sin_addr);
+    if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) return -1;
 
     for (int i = 0; i < max_retries; ++i) {
         int fd = ::socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0) return -1;
         int flag = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
+#ifdef SO_NOSIGPIPE
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &flag, sizeof(flag));
+#endif
         if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
             return fd;
         }
@@ -64,6 +70,8 @@ static int connect_retry(const std::string& host, int port, int max_retries = 10
 }
 
 bool ProcessGroup::init(int rank, int world_size, const std::string& host, int base_port) {
+    if (world_size < 1 || rank < 0 || rank >= world_size || base_port < 1 || world_size > 65536 - base_port)
+        return false;
     int my_port = base_port + rank;
     int next_rank = (rank + 1) % std::max(1, world_size);
     int next_port = base_port + next_rank;
@@ -71,6 +79,9 @@ bool ProcessGroup::init(int rank, int world_size, const std::string& host, int b
 }
 
 bool ProcessGroup::init_multinode(int rank, int world_size, const std::string& next_host, int my_port, int next_port) {
+    if (world_size <= 0 || rank < 0 || rank >= world_size || my_port < 1 || my_port > 65535 ||
+        next_port < 1 || next_port > 65535) return false;
+    shutdown();
     rank_ = rank;
     world_size_ = world_size;
     if (world_size <= 1) {
@@ -78,24 +89,18 @@ bool ProcessGroup::init_multinode(int rank, int world_size, const std::string& n
         return true;
     }
 
-    int listen_fd = create_listener(my_port);
+    int listen_fd = create_listener(my_port, next_host == "127.0.0.1");
     if (listen_fd < 0) return false;
-
-    int accepted_fd = -1;
-    std::thread accept_th([&]() {
-        sockaddr_in peer{};
-        socklen_t len = sizeof(peer);
-        accepted_fd = ::accept(listen_fd, reinterpret_cast<sockaddr*>(&peer), &len);
-        if (accepted_fd >= 0) {
-            int flag = 1;
-            setsockopt(accepted_fd, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
-        }
-    });
-
+    // listen() queues the incoming peer while we connect. Do not wait
+    // indefinitely in accept if the previous rank never arrives.
     send_fd_ = connect_retry(next_host, next_port);
-    accept_th.join();
+    pollfd listener{listen_fd, POLLIN, 0};
+    if (send_fd_ >= 0 && ::poll(&listener, 1, 5000) > 0 && (listener.revents & POLLIN)) {
+        recv_fd_ = ::accept(listen_fd, nullptr, nullptr);
+        int flag = 1;
+        if (recv_fd_ >= 0) setsockopt(recv_fd_, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
+    }
     ::close(listen_fd);
-    recv_fd_ = accepted_fd;
 
     if (send_fd_ < 0 || recv_fd_ < 0) {
         shutdown();
@@ -107,9 +112,15 @@ bool ProcessGroup::init_multinode(int rank, int world_size, const std::string& n
 
 bool ProcessGroup::send_all(int fd, const void* buf, size_t bytes) {
     const uint8_t* p = static_cast<const uint8_t*>(buf);
+#ifdef MSG_NOSIGNAL
+    constexpr int flags = MSG_NOSIGNAL;
+#else
+    constexpr int flags = 0;
+#endif
     size_t sent = 0;
     while (sent < bytes) {
-        ssize_t n = ::send(fd, p + sent, bytes - sent, 0);
+        ssize_t n = ::send(fd, p + sent, bytes - sent, flags);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return false;
         sent += static_cast<size_t>(n);
     }
@@ -121,6 +132,7 @@ bool ProcessGroup::recv_all(int fd, void* buf, size_t bytes) {
     size_t got = 0;
     while (got < bytes) {
         ssize_t n = ::recv(fd, p + got, bytes - got, 0);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return false;
         got += static_cast<size_t>(n);
     }
@@ -138,7 +150,8 @@ bool ProcessGroup::exchange_ring(const void* send_buf, size_t send_bytes, void* 
 }
 
 bool ProcessGroup::all_reduce_sum(float* data, size_t count) {
-    if (!initialized_ || world_size_ <= 1 || count == 0) return true;
+    if (!initialized_ || (!data && count)) return false;
+    if (world_size_ <= 1 || count == 0) return true;
 
     std::vector<size_t> offsets(world_size_ + 1, 0);
     size_t base = count / static_cast<size_t>(world_size_);
@@ -184,7 +197,9 @@ bool ProcessGroup::all_reduce_avg(float* data, size_t count) {
 }
 
 bool ProcessGroup::broadcast(float* data, size_t count, int root) {
-    if (!initialized_ || world_size_ <= 1 || count == 0) return true;
+    if (root < 0 || root >= world_size_) return false;
+    if (!initialized_ || (!data && count)) return false;
+    if (world_size_ <= 1 || count == 0) return true;
     if (rank_ != root) {
         std::memset(data, 0, count * sizeof(float));
     }
@@ -197,16 +212,18 @@ bool ProcessGroup::barrier() {
 }
 
 bool ProcessGroup::sync_gradients(std::vector<Tensor>& params) {
-    if (!initialized_ || world_size_ <= 1) return true;
+    if (!initialized_) return false;
+    if (world_size_ <= 1) return true;
     for (auto& p : params) {
-        if (!p.impl()->grad.host_ptr) continue;
+        // Every rank must participate even when its local gradient is zero.
         if (!all_reduce_avg(p.grad(), p.numel())) return false;
     }
     return true;
 }
 
 bool ProcessGroup::all_gather(const float* local_shard, float* full_out, size_t shard_len) {
-    if (!initialized_ || shard_len == 0) return true;
+    if (!initialized_ || ((!local_shard || !full_out) && shard_len)) return false;
+    if (!shard_len) return true;
     std::memcpy(full_out + static_cast<size_t>(rank_) * shard_len, local_shard, shard_len * sizeof(float));
     if (world_size_ <= 1) return true;
     for (int step = 0; step < world_size_ - 1; ++step) {
@@ -221,7 +238,8 @@ bool ProcessGroup::all_gather(const float* local_shard, float* full_out, size_t 
 }
 
 bool ProcessGroup::reduce_scatter_avg(const float* full_in, float* local_shard_out, size_t shard_len) {
-    if (!initialized_ || shard_len == 0) return true;
+    if (!initialized_ || ((!full_in || !local_shard_out) && shard_len)) return false;
+    if (!shard_len) return true;
     if (world_size_ <= 1) {
         std::memcpy(local_shard_out, full_in, shard_len * sizeof(float));
         return true;
@@ -263,7 +281,12 @@ FSDPZeRO3::FSDPZeRO3(ProcessGroup& pg, float lr, float beta1, float beta2, float
 
 size_t FSDPZeRO3::register_param(const std::vector<int64_t>& full_shape, const float* full_init_data) {
     size_t full_n = 1;
-    for (auto d : full_shape) full_n *= static_cast<size_t>(d);
+    if (!pg_.is_initialized() || !full_init_data) throw std::invalid_argument("Missing process group or parameter data");
+    for (auto d : full_shape) {
+        if (d <= 0 || static_cast<size_t>(d) > SIZE_MAX / sizeof(float) / full_n)
+            throw std::invalid_argument("Invalid sharded parameter dimensions");
+        full_n *= static_cast<size_t>(d);
+    }
     size_t w = static_cast<size_t>(std::max(1, pg_.world_size()));
     size_t shard = (full_n + w - 1) / w;
 
@@ -284,6 +307,7 @@ size_t FSDPZeRO3::register_param(const std::vector<int64_t>& full_shape, const f
 }
 
 bool FSDPZeRO3::gather_param(size_t idx, float* full_out) {
+    if (idx >= params_.size() || !full_out) return false;
     const auto& sp = params_[idx];
     size_t w = static_cast<size_t>(std::max(1, pg_.world_size()));
     std::vector<float> padded(w * sp.shard_len, 0.0f);
@@ -293,6 +317,7 @@ bool FSDPZeRO3::gather_param(size_t idx, float* full_out) {
 }
 
 bool FSDPZeRO3::reduce_scatter_and_step(size_t idx, const float* full_grad) {
+    if (idx >= params_.size() || !full_grad) return false;
     auto& sp = params_[idx];
     size_t w = static_cast<size_t>(std::max(1, pg_.world_size()));
     std::vector<float> padded(w * sp.shard_len, 0.0f);
@@ -329,6 +354,8 @@ size_t FSDPZeRO3::total_full_params() const {
 
 ColumnParallelLinear::ColumnParallelLinear(ProcessGroup& pg, int in_dim, int out_dim, const float* full_weight_init)
     : pg_(pg), in_dim_(in_dim), out_dim_(out_dim), local_out_(out_dim / std::max(1, pg.world_size())) {
+    if (!pg.is_initialized() || in_dim <= 0 || out_dim <= 0 || out_dim % pg.world_size())
+        throw std::invalid_argument("Invalid parallel linear dimensions or process group");
     w_local_.assign(static_cast<size_t>(in_dim_) * local_out_, 0.0f);
     if (full_weight_init) {
         int col_off = pg_.rank() * local_out_;
@@ -346,6 +373,8 @@ void ColumnParallelLinear::forward(const float* x, float* y_local, int batch_row
 
 RowParallelLinear::RowParallelLinear(ProcessGroup& pg, int in_dim, int out_dim, const float* full_weight_init)
     : pg_(pg), out_dim_(out_dim), local_in_(in_dim / std::max(1, pg.world_size())) {
+    if (!pg.is_initialized() || in_dim <= 0 || out_dim <= 0 || in_dim % pg.world_size())
+        throw std::invalid_argument("Invalid parallel linear dimensions or process group");
     w_local_.assign(static_cast<size_t>(local_in_) * out_dim_, 0.0f);
     if (full_weight_init) {
         int row_off = pg_.rank() * local_in_;

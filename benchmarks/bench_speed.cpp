@@ -1,109 +1,121 @@
-#include "orvex/arena.hpp"
-#include "orvex/backends.hpp"
 #include "orvex/tensor.hpp"
-
+#include <algorithm>
 #include <chrono>
-#include <cstring>
+#include <cmath>
 #include <iomanip>
 #include <iostream>
+#include <stdexcept>
+#include <random>
 #include <sys/resource.h>
-#include <vector>
 
 using namespace orvex;
-using Clock = std::chrono::high_resolution_clock;
+using Clock = std::chrono::steady_clock;
 
-static double peak_rss_mb() {
+static double peak_rss_mib() {
     struct rusage ru{};
-    getrusage(RUSAGE_SELF, &ru);
-    return static_cast<double>(ru.ru_maxrss) / (1024.0 * 1024.0);
+    if (getrusage(RUSAGE_SELF, &ru) != 0) throw std::runtime_error("getrusage failed");
+#ifdef __APPLE__
+    return ru.ru_maxrss / (1024.0 * 1024.0);
+#else
+    return ru.ru_maxrss / 1024.0;
+#endif
 }
 
-int main() {
-    metal::initialize();
-    RooflineRouter::set_policy(ORVX_BACKEND_METAL);
-
-    {
-        NoGradGuard ng;
-        constexpr int M = 2048, N = 2048, K = 2048;
-        double flops = 2.0 * M * N * K;
-
-        Tensor A32 = Tensor::randn({M, K}, 1, 0.05f, false, true);
-        Tensor B32 = Tensor::randn({K, N}, 2, 0.05f, false, true);
-        Tensor C32 = Tensor::empty({M, N}, false, true);
-
-        auto A16 = persistent_arena().allocate(static_cast<size_t>(M) * K * 2);
-        auto B16 = persistent_arena().allocate(static_cast<size_t>(K) * N * 2);
-        auto C16 = persistent_arena().allocate(static_cast<size_t>(M) * N * 2);
-        std::memset(A16.host_ptr, 0x3C, static_cast<size_t>(M) * K * 2);
-        std::memset(B16.host_ptr, 0x3C, static_cast<size_t>(K) * N * 2);
-
-        for (int i = 0; i < 3; ++i) metal::matmul_f32(A32.buffer(), B32.buffer(), C32.buffer(), M, N, K);
-        auto t0 = Clock::now();
-        for (int i = 0; i < 15; ++i) metal::matmul_f32(A32.buffer(), B32.buffer(), C32.buffer(), M, N, K);
-        auto t1 = Clock::now();
-        double ms32 = std::chrono::duration<double, std::milli>(t1 - t0).count() / 15.0;
-
-        for (int i = 0; i < 3; ++i) metal::matmul_f16_native(A16, B16, C16, M, N, K);
-        auto t2 = Clock::now();
-        for (int i = 0; i < 20; ++i) metal::matmul_f16_native(A16, B16, C16, M, N, K);
-        auto t3 = Clock::now();
-        double ms16 = std::chrono::duration<double, std::milli>(t3 - t2).count() / 20.0;
-
-        std::cout << "GEMM [2048x2048] Orvex FP32:        " << std::fixed << std::setprecision(2) << ms32
-                  << " ms (" << std::setprecision(1) << (flops / (ms32 * 1e6)) << " GFLOP/s)\n";
-        std::cout << "GEMM [2048x2048] Orvex FP16-Native: " << std::fixed << std::setprecision(2) << ms16
-                  << " ms (" << std::setprecision(1) << (flops / (ms16 * 1e6)) << " GFLOP/s, "
-                  << std::setprecision(2) << (ms32 / ms16) << "x faster)\n";
+template<class Run>
+static double median_ms(Run run, int repetitions) {
+    run();
+    std::vector<double> times;
+    for (int i = 0; i < repetitions; ++i) {
+        auto t = Clock::now();
+        run();
+        times.push_back(std::chrono::duration<double, std::milli>(Clock::now() - t).count());
     }
+    std::sort(times.begin(), times.end());
+    return times[repetitions / 2];
+}
 
-    {
-        constexpr int kLayers = 24, kD = 1024, kFF = 4096, kSeq = 1024;
-        struct Layer16 {
-            orvx_buffer_t w_gate_up, w_down;
+static void report(const char* label, double ms, double operations) {
+    std::cout << label << " median_ms=" << ms << " GFLOP/s=" << operations / (ms * 1e6) << "\n";
+}
+
+int main() try {
+    NoGradGuard ng;
+    const bool gpu = metal::initialize();
+    const int n = gpu ? 2048 : 512;
+    const double flops = 2.0 * n * n * n;
+    std::cout << std::fixed << std::setprecision(3)
+              << "device=" << (gpu ? metal::device_info() : cpu::device_info()).name
+              << " GEMM=" << n << "x" << n << " warmup=1 samples=11\n";
+    auto a = Tensor::randn({n, n}, 1, 0.05f);
+    auto b = Tensor::randn({n, n}, 2, 0.05f);
+    auto c = Tensor::empty({n, n});
+    auto gemm = [&] {
+        if (gpu) metal::matmul_f32(a.buffer(), b.buffer(), c.buffer(), n, n, n);
+        else cpu::matmul_f32(a.data(), b.data(), c.data(), n, n, n);
+    };
+    double ms = median_ms(gemm, 11);
+    for (int row : {0, 1, n / 2, n - 1}) {
+        double ref = 0;
+        for (int k = 0; k < n; ++k)
+            ref += static_cast<double>(a.data()[row*n+k]) * b.data()[k*n+row];
+        if (!(std::abs(c.data()[row*n+row] - ref) < 1e-4)) throw std::runtime_error("FP32 GEMM check failed");
+    }
+    report("FP32", ms, flops);
+#ifdef __APPLE__
+    if (gpu) {
+        auto half_buffer = [](size_t count) { return persistent_arena().allocate(count * sizeof(__fp16)); };
+        auto half_data = [](orvx_buffer_t buf) { return static_cast<__fp16*>(buf.host_ptr); };
+        auto ah = half_buffer(a.numel()), bh = half_buffer(b.numel()), ch = half_buffer(c.numel());
+        std::copy_n(a.data(), a.numel(), half_data(ah));
+        std::copy_n(b.data(), b.numel(), half_data(bh));
+        auto gemm_half = [&] { metal::matmul_f16_native(ah, bh, ch, n, n, n); };
+        double ms16 = median_ms(gemm_half, 11);
+        for (size_t i = 0; i < c.numel(); ++i)
+            if (!(std::abs(c.data()[i] - half_data(ch)[i]) < 0.003f)) throw std::runtime_error("FP16 GEMM check failed");
+        report("FP16", ms16, flops);
+
+        constexpr int layers = 24, d = 1024, ff = 4096, rows = 1024;
+        struct Layer { orvx_buffer_t gate_up, down; };
+        std::vector<Layer> weights;
+        // Deterministic bounded inputs. Exclude initialization and allocation from timing.
+        auto init = [&](size_t count, int salt, float scale) {
+            auto buf = half_buffer(count);
+            std::mt19937 rng(salt);
+            std::uniform_real_distribution<float> distribution(-scale, scale);
+            for (size_t i = 0; i < count; ++i) half_data(buf)[i] = distribution(rng);
+            return buf;
         };
-        std::vector<Layer16> layers16(kLayers);
-        for (int i = 0; i < kLayers; ++i) {
-            layers16[i].w_gate_up = persistent_arena().allocate(static_cast<size_t>(kD) * (kFF * 2) * 2);
-            layers16[i].w_down = persistent_arena().allocate(static_cast<size_t>(kFF) * kD * 2);
-            std::memset(layers16[i].w_gate_up.host_ptr, 0x20, static_cast<size_t>(kD) * (kFF * 2) * 2);
-            std::memset(layers16[i].w_down.host_ptr, 0x20, static_cast<size_t>(kFF) * kD * 2);
-        }
-        auto X16 = persistent_arena().allocate(static_cast<size_t>(kSeq) * kD * 2);
-        std::memset(X16.host_ptr, 0x38, static_cast<size_t>(kSeq) * kD * 2);
-
-        auto run_f16_fwd_bwd = [&]() {
-            auto cp = scratch_arena().save();
+        for (int i = 0; i < layers; ++i)
+            weights.push_back({init(d * 2 * ff, i, 0.015f), init(ff * d, i + layers, 0.015f)});
+        auto x = init(rows * d, 71, 0.25f);
+        auto gu = half_buffer(rows * 2 * ff), act = half_buffer(rows * ff);
+        auto down = half_buffer(rows * d);
+        orvx_buffer_t residual[2] = {half_buffer(rows * d), half_buffer(rows * d)};
+        auto forward = [&] {
             metal::begin_graph();
-            orvx_buffer_t h = X16;
-            orvx_buffer_t gu = scratch_arena().allocate(static_cast<size_t>(kSeq) * (kFF * 2) * 2);
-            orvx_buffer_t act = scratch_arena().allocate(static_cast<size_t>(kSeq) * kFF * 2);
-            orvx_buffer_t down = scratch_arena().allocate(static_cast<size_t>(kSeq) * kD * 2);
-            orvx_buffer_t next_h = scratch_arena().allocate(static_cast<size_t>(kSeq) * kD * 2);
-            for (int i = 0; i < kLayers; ++i) {
-                metal::matmul_f16_native(h, layers16[i].w_gate_up, gu, kSeq, kFF * 2, kD);
-                metal::fused_split_swiglu_f16(gu, act, kSeq, kFF);
-                metal::matmul_f16_native(act, layers16[i].w_down, down, kSeq, kD, kFF);
-                metal::add_f16(h, down, next_h, static_cast<size_t>(kSeq) * kD);
-                h = next_h;
-            }
-            for (int i = kLayers - 1; i >= 0; --i) {
-                metal::matmul_f16_native(h, layers16[i].w_down, act, kSeq, kFF, kD, false, true);
-                metal::matmul_f16_native(gu, layers16[i].w_gate_up, down, kSeq, kD, kFF * 2, false, true);
+            auto h = x;
+            for (int i = 0; i < layers; ++i) {
+                metal::matmul_f16_native(h, weights[i].gate_up, gu, rows, ff * 2, d);
+                metal::fused_split_swiglu_f16(gu, act, rows, ff);
+                metal::matmul_f16_native(act, weights[i].down, down, rows, d, ff);
+                metal::add_f16(h, down, residual[i % 2], rows * d);
+                h = residual[i % 2];
             }
             metal::end_graph_and_sync();
-            scratch_arena().restore(cp);
         };
-
-        run_f16_fwd_bwd();
-        auto t0 = Clock::now();
-        constexpr int kSteps = 10;
-        for (int s = 0; s < kSteps; ++s) run_f16_fwd_bwd();
-        auto t1 = Clock::now();
-        double ms16 = std::chrono::duration<double, std::milli>(t1 - t0).count() / kSteps;
-        std::cout << "24-Layer 503M-Scale Fused-GateUp (1024 tok) Orvex FP16-Native: "
-                  << std::setprecision(2) << ms16 << " ms/step ("
-                  << std::setprecision(1) << (kSeq * 1000.0 / ms16) << " tok/s) | Peak RAM: "
-                  << std::setprecision(2) << (peak_rss_mb() / 1024.0) << " GB\n";
+        double forward_ms = median_ms(forward, 7);
+        auto* out = half_data(residual[(layers - 1) % 2]);
+        double change = 0;
+        for (int i = 0; i < rows * d; ++i) change += std::abs(static_cast<float>(out[i]) - half_data(x)[i]);
+        if (!std::isfinite(change) || change == 0) throw std::runtime_error("Invalid MLP output");
+        std::cout << "FP16 residual SwiGLU MLP forward only (24 layers, 1024 rows, 302M weights)"
+                  << " warmup=1 samples=7 median_ms=" << forward_ms << "\n";
     }
+#endif
+    if (!gpu) std::cout << "SKIP Metal FP16 workloads (no Metal device)\n";
+    std::cout << "process_peak_rss_MiB=" << peak_rss_mib() << "\n";
     return 0;
+} catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
 }

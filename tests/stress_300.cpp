@@ -1,3 +1,4 @@
+#include "test_directory.hpp"
 #include "orvex/abi.h"
 #include "orvex/arena.hpp"
 #include "orvex/backends.hpp"
@@ -8,9 +9,8 @@
 #include "orvex/io.hpp"
 #include "orvex/tensor.hpp"
 #include "orvex/vision.hpp"
-#include <filesystem>
-#include <fstream>
-
+#include <algorithm>
+#include <tuple>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -22,16 +22,6 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
-
-extern "C" {
-int orvex_init(void);
-void orvex_device_name(char* out_buf, size_t max_len);
-int orvex_matmul_f32(const float* A, const float* B, float* C, int M, int N, int K);
-int orvex_fused_swiglu_f32(const float* gate, const float* up, float* out, size_t n);
-int orvex_rms_norm_f32(const float* x, const float* weight, float* out, int rows, int cols, float eps);
-int orvex_cross_entropy_f32(const float* logits, const int32_t* targets, float* loss_out, int rows, int vocab_size);
-int orvex_emit_kernel(int target_backend, char* out_src, size_t max_len);
-}
 
 using namespace orvex;
 
@@ -56,14 +46,16 @@ static double max_abs_diff(const float* a, const float* b, size_t n) {
     double m = 0.0;
     for (size_t i = 0; i < n; ++i) {
         double d = std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i]));
+        if (!std::isfinite(d)) return INFINITY;
         if (d > m) m = d;
     }
     return m;
 }
 
 int main() {
+    TestDirectory tmp;
     bool has_metal = metal::initialize();
-    std::cout << "=== ORVEX v0.1.2 — 330+ DIVERSE BUG-HUNTING & STRESS SUITE ===\n";
+    std::cout << "=== ORVEX STRESS SUITE ===\n";
 
     {
         NoGradGuard ng;
@@ -374,7 +366,7 @@ int main() {
         for (int i = 0; i < 15; ++i) {
             m["w." + std::to_string(i)] = Tensor::randn({4, 8 + i}, 1100 + i, 0.5f, false, true);
         }
-        std::string spath = "/tmp/orvex_15tensors.safetensors";
+        std::string spath = tmp.path + "/orvex_15tensors.safetensors";
         expect("Safetensors save 15 tensors", io::save_safetensors(spath, m));
         io::SafetensorsFile sf;
         expect("Safetensors open 15 tensors", sf.open(spath) && sf.tensors.size() == 15);
@@ -867,7 +859,7 @@ int main() {
 
     {
         RooflineRouter::set_policy(ORVX_BACKEND_CPU);
-        std::string hdir = "/tmp/orvex_hf_e2e_test";
+        std::string hdir = tmp.path + "/orvex_hf_e2e_test";
         std::filesystem::create_directories(hdir);
         {
             std::ofstream cf(hdir + "/config.json");

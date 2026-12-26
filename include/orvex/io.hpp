@@ -27,6 +27,8 @@ struct SafetensorsFile {
     std::unordered_map<std::string, Tensor> load_all(bool requires_grad = false, bool persistent = true) const;
 };
 
+bool load_weights(const std::string& path, const std::unordered_map<std::string, Tensor>& expected);
+
 bool save_safetensors(const std::string& file_path,
                       const std::unordered_map<std::string, Tensor>& tensors);
 

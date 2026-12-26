@@ -1,4 +1,6 @@
 import ctypes
+import os
+import operator
 from pathlib import Path
 import numpy as np
 
@@ -8,6 +10,8 @@ BACKEND_HIP = 4
 BACKEND_WGSL = 5
 
 def _find_library():
+    if "ORVEX_LIBRARY" in os.environ:
+        return str(Path(os.environ["ORVEX_LIBRARY"]).resolve(strict=True))
     here = Path(__file__).resolve().parent
     for p in [
         here / "liborvex.dylib",
@@ -24,6 +28,7 @@ _FP = ctypes.POINTER(ctypes.c_float)
 _IP = ctypes.POINTER(ctypes.c_int32)
 
 _lib.orvex_init.restype = ctypes.c_int
+_lib.orvex_device_name.restype = None
 _lib.orvex_device_name.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
 _lib.orvex_matmul_f32.argtypes = [_FP, _FP, _FP, ctypes.c_int, ctypes.c_int, ctypes.c_int]
 _lib.orvex_matmul_f32.restype = ctypes.c_int
@@ -78,6 +83,42 @@ def _fp(arr: np.ndarray):
 def _ip(arr: np.ndarray):
     return arr.ctypes.data_as(_IP)
 
+def _same_shape(x, *others):
+    if not x.size or any(a.shape != x.shape for a in others):
+        raise ValueError("Expected nonempty arrays with equal shapes")
+
+def _vector(x, width):
+    if width <= 0 or x.shape != (width,):
+        raise ValueError(f"Expected a vector of length {width}, got {x.shape}")
+
+def _indices(values, rows, vocab):
+    values = np.asarray(values)
+    _vector(values, rows)
+    if values.dtype.kind not in "iu" or np.any(values < 0) or np.any(values >= vocab):
+        raise ValueError("Expected integer indices within the vocabulary")
+    return np.ascontiguousarray(values, dtype=np.int32)
+
+def _heads(x, count, rotary=False):
+    count = operator.index(count)
+    if count <= 0 or x.ndim != 2 or not x.size or x.shape[1] % count:
+        raise ValueError("Expected [sequence, heads * head_dim] with positive dimensions")
+    if rotary and (x.shape[1] // count) % 2:
+        raise ValueError("RoPE requires an even head dimension")
+    return count
+
+def _conv_shape(x, weight, stride, padding):
+    stride, padding = operator.index(stride), operator.index(padding)
+    n, channels, h, w = x.shape
+    out_channels, inputs, kh, kw = weight.shape
+    if (not x.size or not weight.size or inputs != channels or stride <= 0 or padding < 0
+            or h + 2 * padding < kh or w + 2 * padding < kw
+            or max(stride, h + 2 * padding, w + 2 * padding) > 2**31 - 1):
+        raise ValueError("Invalid convolution dimensions, stride or padding")
+    shape = (n, out_channels, (h + 2 * padding - kh) // stride + 1, (w + 2 * padding - kw) // stride + 1)
+    if np.prod(shape, dtype=object) > 2**31 - 1:
+        raise ValueError("Convolution output exceeds native index range")
+    return shape
+
 def device_name() -> str:
     buf = ctypes.create_string_buffer(256)
     _lib.orvex_device_name(buf, 256)
@@ -87,7 +128,7 @@ def matmul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     a = np.ascontiguousarray(a, dtype=np.float32)
     b = np.ascontiguousarray(b, dtype=np.float32)
     m, k = a.shape
-    if b.shape[0] != k:
+    if b.ndim != 2 or not a.size or not b.size or b.shape[0] != k:
         raise ValueError(f"matmul shape mismatch: {a.shape} vs {b.shape}")
     n = b.shape[1]
     out = np.empty((m, n), dtype=np.float32)
@@ -97,6 +138,7 @@ def matmul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 def fused_swiglu(gate: np.ndarray, up: np.ndarray) -> np.ndarray:
     gate = np.ascontiguousarray(gate, dtype=np.float32)
     up = np.ascontiguousarray(up, dtype=np.float32)
+    _same_shape(gate, up)
     out = np.empty_like(gate)
     _check(_lib.orvex_fused_swiglu_f32(_fp(gate), _fp(up), _fp(out), gate.size), "fused_swiglu")
     return out
@@ -105,6 +147,7 @@ def fused_swiglu_backward(gate: np.ndarray, up: np.ndarray, dy: np.ndarray):
     gate = np.ascontiguousarray(gate, dtype=np.float32)
     up = np.ascontiguousarray(up, dtype=np.float32)
     dy = np.ascontiguousarray(dy, dtype=np.float32)
+    _same_shape(gate, up, dy)
     dg = np.zeros_like(gate)
     du = np.zeros_like(up)
     _check(_lib.orvex_fused_swiglu_backward_f32(_fp(gate), _fp(up), _fp(dy), _fp(dg), _fp(du), gate.size), "fused_swiglu_backward")
@@ -114,6 +157,7 @@ def rms_norm(x: np.ndarray, weight: np.ndarray, eps: float = 1e-6) -> np.ndarray
     x = np.ascontiguousarray(x, dtype=np.float32)
     w = np.ascontiguousarray(weight, dtype=np.float32)
     rows, cols = x.shape
+    _vector(w, cols)
     out = np.empty_like(x)
     _check(_lib.orvex_rms_norm_f32(_fp(x), _fp(w), _fp(out), rows, cols, float(eps)), "rms_norm")
     return out
@@ -123,6 +167,8 @@ def rms_norm_backward(x: np.ndarray, weight: np.ndarray, dy: np.ndarray, eps: fl
     w = np.ascontiguousarray(weight, dtype=np.float32)
     dy = np.ascontiguousarray(dy, dtype=np.float32)
     rows, cols = x.shape
+    _vector(w, cols)
+    _same_shape(x, dy)
     dx = np.zeros_like(x)
     dw = np.zeros_like(w)
     _check(_lib.orvex_rms_norm_backward_f32(_fp(x), _fp(w), _fp(dy), _fp(dx), _fp(dw), rows, cols, float(eps)), "rms_norm_backward")
@@ -133,6 +179,8 @@ def causal_attention(q: np.ndarray, k: np.ndarray, v: np.ndarray, num_heads: int
     k = np.ascontiguousarray(k, dtype=np.float32)
     v = np.ascontiguousarray(v, dtype=np.float32)
     seq_len, d_model = q.shape
+    num_heads = _heads(q, num_heads)
+    _same_shape(q, k, v)
     head_dim = d_model // num_heads
     out = np.empty_like(q)
     _check(_lib.orvex_causal_attention_f32(_fp(q), _fp(k), _fp(v), _fp(out), seq_len, num_heads, head_dim), "causal_attention")
@@ -144,7 +192,10 @@ def causal_attention_backward(q: np.ndarray, k: np.ndarray, v: np.ndarray, do: n
     v = np.ascontiguousarray(v, dtype=np.float32)
     do = np.ascontiguousarray(do, dtype=np.float32)
     seq_len, d_model = q.shape
+    num_heads = _heads(q, num_heads)
+    _same_shape(q, k, v)
     head_dim = d_model // num_heads
+    _same_shape(q, do)
     dq = np.zeros_like(q)
     dk = np.zeros_like(k)
     dv = np.zeros_like(v)
@@ -153,12 +204,14 @@ def causal_attention_backward(q: np.ndarray, k: np.ndarray, v: np.ndarray, do: n
 
 def apply_rope(x: np.ndarray, num_heads: int, theta: float = 10000.0) -> np.ndarray:
     out = np.ascontiguousarray(x, dtype=np.float32).copy()
+    num_heads = _heads(out, num_heads, rotary=True)
     seq_len, d_model = out.shape
     _check(_lib.orvex_apply_rope_f32(_fp(out), seq_len, num_heads, d_model // num_heads, float(theta)), "apply_rope")
     return out
 
 def apply_rope_backward(dx: np.ndarray, num_heads: int, theta: float = 10000.0) -> np.ndarray:
     out = np.ascontiguousarray(dx, dtype=np.float32).copy()
+    num_heads = _heads(out, num_heads, rotary=True)
     seq_len, d_model = out.shape
     _check(_lib.orvex_apply_rope_backward_f32(_fp(out), seq_len, num_heads, d_model // num_heads, float(theta)), "apply_rope_backward")
     return out
@@ -167,7 +220,9 @@ def layer_norm(x: np.ndarray, gamma: np.ndarray, beta: np.ndarray, eps: float = 
     x = np.ascontiguousarray(x, dtype=np.float32)
     gamma = np.ascontiguousarray(gamma, dtype=np.float32)
     beta = np.ascontiguousarray(beta, dtype=np.float32)
+    _vector(beta, x.shape[-1])
     out = np.empty_like(x)
+    _vector(gamma, x.shape[-1])
     rows = x.size // x.shape[-1]
     cols = x.shape[-1]
     _check(_lib.orvex_layer_norm_f32(_fp(x), _fp(gamma), _fp(beta), _fp(out), rows, cols, float(eps)), "layer_norm")
@@ -177,8 +232,10 @@ def layer_norm_backward(x: np.ndarray, gamma: np.ndarray, dy: np.ndarray, eps: f
     x = np.ascontiguousarray(x, dtype=np.float32)
     gamma = np.ascontiguousarray(gamma, dtype=np.float32)
     dy = np.ascontiguousarray(dy, dtype=np.float32)
+    _vector(gamma, x.shape[-1])
     rows = x.size // x.shape[-1]
     cols = x.shape[-1]
+    _same_shape(x, dy)
     dx = np.zeros_like(x)
     dg = np.zeros_like(gamma)
     db = np.zeros_like(gamma)
@@ -194,6 +251,7 @@ def gelu(x: np.ndarray) -> np.ndarray:
 def gelu_backward(x: np.ndarray, dy: np.ndarray) -> np.ndarray:
     x = np.ascontiguousarray(x, dtype=np.float32)
     dy = np.ascontiguousarray(dy, dtype=np.float32)
+    _same_shape(x, dy)
     dx = np.zeros_like(x)
     _check(_lib.orvex_gelu_backward_f32(_fp(x), _fp(dy), _fp(dx), x.size), "gelu_backward")
     return dx
@@ -203,12 +261,11 @@ def conv2d(x: np.ndarray, weight: np.ndarray, bias: np.ndarray = None, stride: i
     weight = np.ascontiguousarray(weight, dtype=np.float32)
     N, C_in, H, W = x.shape
     C_out, _, KH, KW = weight.shape
-    OH = (H + 2 * padding - KH) // stride + 1
-    OW = (W + 2 * padding - KW) // stride + 1
-    out = np.empty((N, C_out, OH, OW), dtype=np.float32)
+    out = np.empty(_conv_shape(x, weight, stride, padding), dtype=np.float32)
     b_ptr = None
     if bias is not None:
         bias = np.ascontiguousarray(bias, dtype=np.float32)
+        _vector(bias, C_out)
         b_ptr = _fp(bias)
     _check(_lib.orvex_conv2d_f32(_fp(x), _fp(weight), b_ptr, _fp(out), N, C_in, H, W, C_out, KH, KW, int(stride), int(padding)), "conv2d")
     return out
@@ -219,6 +276,8 @@ def conv2d_backward(x: np.ndarray, weight: np.ndarray, dy: np.ndarray, has_bias:
     dy = np.ascontiguousarray(dy, dtype=np.float32)
     N, C_in, H, W = x.shape
     C_out, _, KH, KW = weight.shape
+    if dy.shape != _conv_shape(x, weight, stride, padding):
+        raise ValueError("Unexpected convolution output gradient shape")
     dx = np.zeros_like(x)
     dw = np.zeros_like(weight)
     db = np.zeros((C_out,), dtype=np.float32) if has_bias else None
@@ -230,16 +289,16 @@ def conv2d_backward(x: np.ndarray, weight: np.ndarray, dy: np.ndarray, has_bias:
 
 def cross_entropy(logits: np.ndarray, targets: np.ndarray) -> float:
     logits = np.ascontiguousarray(logits, dtype=np.float32)
-    targets = np.ascontiguousarray(targets, dtype=np.int32)
     rows, vocab = logits.shape
+    targets = _indices(targets, rows, vocab)
     loss = ctypes.c_float(0.0)
     _check(_lib.orvex_cross_entropy_f32(_fp(logits), _ip(targets), ctypes.byref(loss), rows, vocab), "cross_entropy")
     return float(loss.value)
 
 def cross_entropy_with_grad(logits: np.ndarray, targets: np.ndarray):
     logits = np.ascontiguousarray(logits, dtype=np.float32)
-    targets = np.ascontiguousarray(targets, dtype=np.int32)
     rows, vocab = logits.shape
+    targets = _indices(targets, rows, vocab)
     loss = ctypes.c_float(0.0)
     dlogits = np.zeros_like(logits)
     _check(_lib.orvex_cross_entropy_backward_f32(_fp(logits), _ip(targets), ctypes.byref(loss), _fp(dlogits), rows, vocab), "cross_entropy_backward")
@@ -250,9 +309,11 @@ def grpo_loss(policy_logits: np.ndarray, old_logprobs: np.ndarray, ref_logprobs:
     pl = np.ascontiguousarray(policy_logits, dtype=np.float32)
     ol = np.ascontiguousarray(old_logprobs, dtype=np.float32)
     rl = np.ascontiguousarray(ref_logprobs, dtype=np.float32)
-    act = np.ascontiguousarray(actions, dtype=np.int32)
     adv = np.ascontiguousarray(advantages, dtype=np.float32)
     rows, vocab = pl.shape
+    act = _indices(actions, rows, vocab)
+    for vec in (ol, rl, adv):
+        _vector(vec, rows)
     dlogits = np.zeros_like(pl)
     out_loss = ctypes.c_float(0.0)
     out_kl = ctypes.c_float(0.0)
@@ -264,6 +325,12 @@ def grpo_loss(policy_logits: np.ndarray, old_logprobs: np.ndarray, ref_logprobs:
 
 def fused_adamw_step(param: np.ndarray, grad: np.ndarray, m: np.ndarray, v: np.ndarray,
                      lr: float, beta1: float, beta2: float, eps: float, weight_decay: float, step: int):
+    _same_shape(param, grad, m, v)
+    for arr in (param, grad, m, v):
+        if arr.dtype != np.float32 or not arr.flags.c_contiguous or not arr.flags.aligned:
+            raise ValueError("AdamW requires contiguous, aligned float32 buffers")
+    if not all(arr.flags.writeable for arr in (param, m, v)):
+        raise ValueError("AdamW parameter and state must be writable")
     _check(_lib.orvex_fused_adamw_f32(
         _fp(param), _fp(grad), _fp(m), _fp(v), param.size,
         float(lr), float(beta1), float(beta2), float(eps), float(weight_decay), int(step)

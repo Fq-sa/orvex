@@ -20,6 +20,8 @@ struct TensorImpl {
     bool is_persistent = false;
 
     std::vector<std::shared_ptr<TensorImpl>> parents;
+    // Owned by this node. A callback may borrow its output during backward(),
+    // but must never capture a shared_ptr to itself.
     std::function<void()> backward_fn;
 
     float* ptr() { return static_cast<float*>(data.host_ptr); }

@@ -1,87 +1,120 @@
----
-license: apache-2.0
-language:
-  - en
-tags:
-  - cpp
-  - metal
-  - cuda
-  - rocm
-  - flash-attention
-  - grpo
-  - int4
-  - tensor-compiler
-  - llm-training
----
+# Orvex
 
-# Orvex v0.1.7
+Orvex is a C++20 tensor and autograd runtime with a C interface, a NumPy-based Python package and two experimental language model training tools. The examples below target this source checkout. The [published Python package](https://pypi.org/project/orvex-ai/) has its own release history.
 
-Orvex (`orvex-ai` on PyPI) is a GPU-first, zero-copy C++20/C11 tensor compiler, multi-backend GPU execution runtime, and causal Transformer / Hybrid Gated DeltaNet training engine.
+## Build and test
 
-- **PyPI**: `pip install orvex-ai`
-- **Scientific Paper (Zenodo DOI)**: https://doi.org/10.5281/zenodo.25460680
-
-## Architecture
-
-- **Algebraic E-Graph IR (`include/orvex/graph.hpp`, `src/graph.cpp`)**: Hash-consed DAG rewriter and vertical elementwise fusion running in microseconds without Python overhead.
-- **Universal Kernel Compiler & Dynamic GPU Execution (`src/backend_metal.mm`, `src/backend_gpu_ext.cpp`)**: Emits and executes fused kernels across **Apple Metal 4**, **NVIDIA CUDA (Driver API + NVRTC JIT)**, **AMD ROCm HIP (HIP Runtime + HIPRTC JIT)**, and **ARM64 NEON/AMX**.
-- **Zero-Copy Unified Memory Arena (`include/orvex/arena.hpp`, `src/arena.cpp`)**: 16 KB page-aligned slab allocator with `O(1)` checkpoint restore and zero heap allocations inside training loops.
-- **RoPE + Causal FlashAttention + Fused Cross-Entropy**: Online-softmax multi-head causal attention (forward + `dQ/dK/dV` backward), Rotary Positional Embeddings (forward + backward), and numerically stable cross-entropy loss.
-- **Real GRPO Reinforcement Learning (`grpo_loss`)**: Group rollouts, group-relative advantage normalization, PPO/GRPO clipped surrogate objective, and Schulman unbiased KL divergence penalty against a frozen reference policy.
-- **Orvex-SCNO Optimizer**: Spectral-Cautious Dual-EMA Newton-Schulz optimizer combining dual-timescale momentum, 5-step quintic Newton-Schulz orthogonalization on 2D matrices, cautious directional gating, and Cosine LR scheduling.
-- **Native Zero-Cast FP16 + Fused GateUp/Split-SwiGLU + GPU RoPE**: Eliminates per-matmul FP32/FP16 casts and mid-layer CPU round-trips, delivering **2,170 tok/s** (2.02x faster than PyTorch MPS) at **0.63 GB RAM**.
-- **SIMD-Cooperative INT4 Group-64 GEMM**: In-register dequantization (`4.25 bits/weight`) enabling 4B-parameter QLoRA and RL training in ~2.2 GB unified memory.
-- **Native Hugging Face Pretrained Loader (`include/orvex/hf_loader.hpp`, `src/hf_loader.cpp`)**: Loads `config.json`, BPE `tokenizer.json` (with greedy merge encoding/decoding), and single or sharded `.safetensors` (`F32`/`F16`/`BF16`) plus `GGUF` v2/v3 inspection.
-- **Native Qwen3.5-4B Hybrid Gated DeltaNet + INT4 QLoRA (`include/orvex/qwen35.hpp`, `src/qwen35.cpp`)**: Full Metal GPU forward and complete backward (`dQ/dK/dV/dZ/da/db`) for 24 Gated DeltaNet linear-attention layers + 8 Full Attention layers with assistant-only SFT masking and real group-rollout GRPO.
-- **Distributed TCP Ring-AllReduce, FSDP ZeRO-3 & Tensor Parallelism (`include/orvex/distributed.hpp`, `src/distributed.cpp`)**: Multi-process and multi-node (`init_multinode`) gradient synchronization (`all_reduce_avg`, `all_gather`, `reduce_scatter_avg`, `broadcast`, `barrier`) with zero external MPI/NCCL build dependencies.
-- **GPU-Backed Multimodal Operators (`include/orvex/vision.hpp`, `src/vision.cpp`)**: Metal GPU forward & backward autograd for `conv2d`, `layer_norm`, `gelu`, `relu`, plus CPU fallback for `conv1d`, `group_norm`, and `avg_pool2d`.
-
-## Verified Benchmarks (Apple M4, 16 GB Unified Memory)
-
-| Workload | Orvex | Baseline | Improvement |
-| :--- | :---: | :---: | :---: |
-| 503M Continued Pre-Training (512 tok) | **623 ms/step** (3.31 GB) | PyTorch MPS: 629 ms (5.86 GB) | **-44% RAM** |
-| 503M RL / GRPO (512 tok) | **645 ms/step** (1.98 GB) | PyTorch MPS: 670 ms (4.28 GB) | **-54% RAM** |
-| 24-Layer Fused-GateUp FP16-Native (1024 tok) | **472 ms/step** (2,170 tok/s, 0.63 GB) | PyTorch MPS FP32: 953 ms (4.29 GB) | **2.02x faster, -85% RAM** |
-| 503M LoRA Fine-Tuning FP32 (1024 tok) | **930 ms/step** (1.99 GB) | PyTorch MPS: 953 ms (4.29 GB) | **-54% RAM** |
-| 4.01B INT4 QLoRA (16 GB laptop) | **2.22 GB RAM** | PyTorch FP16/32: OOM (>14 GB) | **-82% RAM** |
-| 8-Op Deep Fused Megakernel (16.8M elems) | **3.15 ms** | PyTorch: 15.55 ms MPS / 28.9 ms CPU | **4.9x–9.2x faster** |
-| 1,000-Step Causal LM Loss (Orvex-SCNO vs AdamW) | **0.10** (Cosine LR, 118 MB RAM) | AdamW: 0.53 (Cosine LR) | **5.2x lower loss** |
-| 40-Step GRPO RL (Group=4, KL=0.04) | **Reward 0.25 → 0.68** | Frozen Ref: 0.25 | **+168% reward** |
-
-## Technical Overview
-
-| 1. Architecture | 2. Benchmarks & RAM | 3. 1,000-Step Loss & Audit | 4. v0.1.2 Multimodal & Distributed |
-| :---: | :---: | :---: | :---: |
-| ![Orvex Architecture](assets/orvex_story_1.png) | ![Orvex Benchmarks](assets/orvex_story_2.png) | ![Orvex Loss & Verification](assets/orvex_story_3.png) | ![Orvex v0.1.2 Release](assets/orvex_story_4.png) |
-
-## Build & Usage
+Use a C and C++20 compiler, CMake 3.20 or newer and a POSIX environment. The macOS build uses Accelerate and enables Metal by default. Install Python 3.9+ and NumPy before configuring to register the Python tests.
 
 ```bash
-cmake -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
-
-./build/orvex-audit
-
-# Supervised Fine-Tuning / Continued Pre-Training (with RoPE + Cosine LR + Train/Val Split)
-./build/orvex-train --mode finetune --opt scno --lr 0.004 --steps 1000 --warmup 50 --save model.orvex
-
-# Real GRPO Reinforcement Learning (Group Rollouts + Clipped Surrogate + KL Penalty)
-./build/orvex-train --mode rl --opt scno --lr 0.008 --group-size 4 --kl-coef 0.04 --steps 40 --resume model.orvex
+python3 -m pip install 'numpy>=1.24'
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DORVEX_PORTABLE=ON \
+  -DPython3_EXECUTABLE="$(command -v python3)"
+cmake --build build --parallel 4
+ctest --test-dir build --output-on-failure --no-tests=error
+./build/orvex-speed
 ```
 
-### Python Autograd SDK & Self-Update
+For a CPU build on macOS, add `-DORVEX_METAL=OFF` and use a separate build directory. On Linux the CPU backend can load a BLAS library dynamically and has a tiled fallback. The [CI template](scripts/ci_workflow.yml) defines macOS and Ubuntu jobs. Install it under `.github/workflows/ci.yml` to enable GitHub Actions. The local measurements below cover one Mac.
+
+## Python and C
+
+Install from source in a virtual environment with `python3 -m pip install .` or use `python3 -m pip install -e .` for development. The build includes the shared library. Reinstall after native changes, or point `ORVEX_LIBRARY` at a specific CMake-built library. CMake builds the command-line tools separately.
+
+```python
+import numpy as np
+import orvex
+
+x = orvex.Tensor(np.array([[1, 2, 3]], dtype=np.float32), requires_grad=True)
+loss = (x * x).sum()
+loss.backward()
+print(orvex.device_name(), x.grad)  # [[2. 4. 6.]]
+```
+
+[Python examples and numerical checks](tests/test_python.py) cover broadcasting, attention, convolutions, gradients, optimizers and nested `no_grad`. The [C header](include/orvex/abi.h) specifies buffer and status conventions. See the [C example](tests/abi.c). The C entry points serialize access to shared workspace. Direct C++ use requires coordination when sharing arenas.
+
+The optional `orvex-update` command pulls `origin/main` with a fast-forward merge, rebuilds, runs CTest and reinstalls an editable Git checkout. In a regular package installation it asks pip to upgrade `orvex-ai`.
+
+## Run a small training example
+
+This Bash example runs locally with the built-in demonstration text. Supply `--data corpus.txt` on each command to train on your own raw bytes. The default vocabulary has 256 entries. The split reserves roughly the final fifth of the file for validation and the log evaluates one window from that split.
 
 ```bash
-pip install -e .
-python3 -c "import orvex, numpy as np; x = orvex.Tensor(np.ones((4,8), np.float32), requires_grad=True); print(orvex.device_name(), x.shape)"
-
-# Update Orvex to the latest release and auto-verify
-./scripts/orvex-update
-# or after pip install -e .:
-orvex-update
+args=(--layers 1 --d-model 32 --heads 4 --d-ff 64 --rank 4 --seq-len 16 --steps 2 --warmup 0)
+./build/orvex-train "${args[@]}" --mode cp --save build/base.orvex
+./build/orvex-train "${args[@]}" --mode finetune --resume build/base.orvex --save build/tuned.orvex
+./build/orvex-train "${args[@]}" --mode rl --resume build/tuned.orvex --group-size 4 --rollout-length 4
 ```
+
+- `cp` updates the base transformer, embeddings and output head. `finetune` and `rl` update low-rank adapters and the output head. Without a checkpoint the byte model starts from seeded random weights.
+- `ORVEX002` checkpoints store architecture information and weights. Resume with the same dimensions and adapter rank. Optimizer state, step number and random generator state restart. Legacy `ORVEX001` files contain only trainable weights. New checkpoints and adapters replace their destinations only after writing succeeds.
+- The [GRPO implementation](src/training.hpp) samples successive tokens conditioned on each generated prefix. Reward is the fraction of reference positions matched exactly, up to the rollout limit. The loss combines group-normalized advantages, a clipped policy ratio and a KL penalty against a frozen snapshot. Log ratios are bounded for numerical stability. Identical rewards give zero relative advantage. The CLI reports `updates=0` when the group has no reward difference and no KL correction is needed. This simple reward does not measure writing quality or reasoning.
+
+## Local pretrained models
+
+### Qwen2-style causal LM
+
+Supply a compatible local directory containing `config.json`, `tokenizer.json` and `model.safetensors` or indexed shards. The loader checks the shard index when present and converts F32, F16 or BF16 tensors to FP32. Allow memory for converted and transposed weights. The built-in BPE tokenizer supports byte-level symbols and added tokens. Custom normalization, pre-tokenization and chat templates can produce different results in other tokenizers.
+
+```bash
+./build/orvex-train --hf-dir "$HF_DIR" --mode generate --prompt 'The capital of France is' --max-new-tokens 6
+./build/orvex-train --hf-dir "$HF_DIR" --mode lora --data corpus.txt --seq-len 8 --steps 2 \
+  --rank 2 --save build/adapter.safetensors
+./build/orvex-train --hf-dir "$HF_DIR" --mode generate --prompt 'تشرق الشمس من' \
+  --rank 2 --resume build/adapter.safetensors --max-new-tokens 6
+```
+
+### Qwen3.5-4B text QLoRA
+
+`orvex-qwen35` targets the [Qwen3.5-4B text configuration](https://huggingface.co/Qwen/Qwen3.5-4B/blob/main/config.json) with 24 gated DeltaNet layers and 8 full-attention layers. It uses an Orvex directory containing `manifest.json` and `weights.orvxq4`. Each group of 64 matrix weights uses 32 packed bytes and one FP16 scale. Other parameters and runtime buffers require additional space. The quantized base stays frozen in all three stages.
+
+To prepare a new directory, set `HF_35_DIR` to local full-precision model shards and config. Skip the weights command if you already have the two Orvex files. The example converter requires the original `tokenizer.json`.
+
+```bash
+python3 scripts/prepare_qwen35.py weights "$HF_35_DIR" build/q4
+python3 -m pip install tokenizers
+for split in cp_train sft_train rl_train; do
+  python3 scripts/prepare_qwen35.py examples "$split.jsonl" "build/data/$split.tok" \
+    --tokenizer build/q4/tokenizer.json
+done
+./build/orvex-qwen35 --model-dir build/q4 --data-dir build/data --save-lora build/q35.safetensors \
+  --rank 2 --cp-steps 1 --sft-steps 1 --rl-steps 1 --group-size 4 --rollout-length 4
+```
+
+Provide one JSON object per line. Use `{"text":"A passage of training text."}` for continued pretraining and `{"prompt":"Two plus two equals","response":" four."}` for SFT or RL. Format chat turns yourself. The converter encodes prompt and response separately without inserting special tokens and requires a new output path.
+
+Each `.tok` line starts with the prompt length, followed by space-separated token IDs for the entire example. CP uses the full sequence. SFT masks prompt targets and includes the first answer token. RL needs a nonempty prompt and reference answer. Set any stage's step count to zero to omit its file. Use `--resume` with the same rank to load adapter weights.
+
+Optional `val_arabic.tok` and `val_english_replay.tok` supply validation records. With `gen_prompts.tok`, the program saves generated IDs alongside the adapter as `.before.tok` and `.after.tok`. Run either CLI with `--help` for options.
+
+## Runtime scope
+
+| Component | Coverage and boundaries |
+| --- | --- |
+| [Tensor operations](src/tensor.cpp) and [vision](src/vision.cpp) | Reverse-mode differentiation, RoPE, causal attention, cross-entropy, LoRA, AdamW, SCNO, convolutions, pooling and normalization. Backend coverage varies by operation. |
+| [Memory](src/arena.cpp) | 16 KiB-aligned slabs and constant-time scratch checkpoint restoration. Apple shared buffers can avoid copies. NumPy, model loading and some device paths still allocate or copy data. |
+| [Graph](src/graph.cpp) | A hash-consed DAG with pattern rewrites and elementwise kernel generation. WGSL is an emission target only. |
+| [Metal](src/backend_metal.mm) | Apple GPU compute kernels and Metal Performance Shaders. Some model operations still run on the CPU. |
+| [CUDA and HIP](src/backend_gpu_ext.cpp) | Experimental runtime loading and kernel compilation through NVRTC or HIPRTC. Selected operations have GPU paths. CPU fallbacks remain, including gradient calculations. Hardware execution was not verified here. |
+| [Distributed](src/distributed.cpp) | TCP collectives, manually managed parameter and optimizer shards, and row/column-parallel forward helpers. Tests use multiple ranks on loopback. The training CLIs run in one process. |
+| [Model files](src/io.cpp) | Memory-mapped safetensors input, FP32 export and GGUF v2/v3 metadata inspection. GGUF execution is outside this loader. |
+
+## Local verification
+
+Apple M4 with 16 GiB, macOS 27.2.1, Apple Clang 21, Release with portable flags and Metal. [Commands and measured output](benchmarks/results/apple-m4.txt) include warm-ups, sample counts and the model run.
+
+| Timed operation | Samples after one warm-up | Median |
+| --- | ---: | ---: |
+| 2048 × 2048 matrix product, FP32 | 11 | 7.227 ms |
+| 2048 × 2048 matrix product, FP16 | 11 | 6.538 ms |
+| 24 residual SwiGLU blocks, FP16, 1024 rows, 302M weights | 7 | 237.002 ms |
+
+The last row times a forward pass only. It excludes attention, backpropagation and optimizer updates. Peak process RSS for the benchmark was 670.656 MiB. No cross-framework speedup was measured.
+
+A separate Qwen3.5-4B run used existing Q4 weights and one local example per split. Rank-2 adapter training completed one step each of CP, SFT and GRPO. Peak process RSS reached 4161.1 MiB, up from 2150.38 MiB at load. All four GRPO samples scored zero. The group produced no optimizer update, so this run excludes the cost of an active GRPO backward pass. Reloading the saved adapter reproduced both validation losses to the four decimals logged. This verifies execution and persistence on a small sample. Model quality, total GPU memory and longer-context requirements remain unmeasured. The weight conversion utility was checked on small inputs. Full conversion from original 4B shards remains unverified.
+
+[English report](paper/Orvex_Verification_EN.pdf) · [التقرير العربي](paper/Orvex_Verification_AR.pdf) · [Historical material and caveats](archive/legacy/README.md)
 
 ## License
 
-Apache-2.0
+[Apache-2.0](LICENSE)

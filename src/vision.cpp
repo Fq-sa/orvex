@@ -1,6 +1,7 @@
 #include "orvex/vision.hpp"
 #include "orvex/backends.hpp"
 #include <cmath>
+#include <stdexcept>
 #include <cstring>
 #include <vector>
 
@@ -8,16 +9,16 @@ namespace orvex {
 namespace nn {
 
 static void im2col_f32(const float* data_im, int C, int H, int W,
-                       int KH, int KW, int stride, int pad,
+                       int KH, int KW, int stride, int pad_h, int pad_w,
                        int OH, int OW, float* data_col) {
     int col_idx = 0;
     for (int c = 0; c < C; ++c) {
         for (int kh = 0; kh < KH; ++kh) {
             for (int kw = 0; kw < KW; ++kw) {
                 for (int oh = 0; oh < OH; ++oh) {
-                    int ih = oh * stride - pad + kh;
+                    int ih = oh * stride - pad_h + kh;
                     for (int ow = 0; ow < OW; ++ow) {
-                        int iw = ow * stride - pad + kw;
+                        int iw = ow * stride - pad_w + kw;
                         if (ih >= 0 && ih < H && iw >= 0 && iw < W) {
                             data_col[col_idx++] = data_im[(c * H + ih) * W + iw];
                         } else {
@@ -31,16 +32,16 @@ static void im2col_f32(const float* data_im, int C, int H, int W,
 }
 
 static void col2im_f32(const float* data_col, int C, int H, int W,
-                       int KH, int KW, int stride, int pad,
+                       int KH, int KW, int stride, int pad_h, int pad_w,
                        int OH, int OW, float* data_im) {
     int col_idx = 0;
     for (int c = 0; c < C; ++c) {
         for (int kh = 0; kh < KH; ++kh) {
             for (int kw = 0; kw < KW; ++kw) {
                 for (int oh = 0; oh < OH; ++oh) {
-                    int ih = oh * stride - pad + kh;
+                    int ih = oh * stride - pad_h + kh;
                     for (int ow = 0; ow < OW; ++ow) {
-                        int iw = ow * stride - pad + kw;
+                        int iw = ow * stride - pad_w + kw;
                         float val = data_col[col_idx++];
                         if (ih >= 0 && ih < H && iw >= 0 && iw < W) {
                             data_im[(c * H + ih) * W + iw] += val;
@@ -54,6 +55,14 @@ static void col2im_f32(const float* data_col, int C, int H, int W,
 
 Tensor conv2d(const Tensor& input, const Tensor& weight, const Tensor& bias,
               int stride, int padding) {
+    if (input.shape().size() != 4 || weight.shape().size() != 4 || input.shape()[1] != weight.shape()[1] ||
+        stride <= 0 || padding < 0 || (bias.impl() && bias.numel() != static_cast<size_t>(weight.shape()[0])))
+        throw std::invalid_argument("conv2d: invalid shapes, stride or padding");
+    for (size_t axis = 2; axis < input.shape().size(); ++axis) {
+        auto extent = input.shape()[axis] + 2LL * padding;
+        if (extent < weight.shape()[axis] || extent > INT32_MAX)
+            throw std::invalid_argument("Invalid padded convolution extent");
+    }
     const int N = static_cast<int>(input.shape()[0]);
     const int C_in = static_cast<int>(input.shape()[1]);
     const int H = static_cast<int>(input.shape()[2]);
@@ -86,7 +95,7 @@ Tensor conv2d(const Tensor& input, const Tensor& weight, const Tensor& bias,
         for (int n = 0; n < N; ++n) {
             const float* x_n = input.data() + static_cast<size_t>(n) * C_in * H * W;
             float* y_n = out.data() + static_cast<size_t>(n) * C_out * P;
-            im2col_f32(x_n, C_in, H, W, KH, KW, stride, padding, OH, OW, col.data());
+            im2col_f32(x_n, C_in, H, W, KH, KW, stride, padding, padding, OH, OW, col.data());
             cpu::matmul_f32(weight.data(), col.data(), y_n, C_out, P, K, false, false, 1.0f, 0.0f);
             if (has_bias) {
                 const float* bp = bias.data();
@@ -106,7 +115,7 @@ Tensor conv2d(const Tensor& input, const Tensor& weight, const Tensor& bias,
         auto o_impl = out.impl();
         o_impl->parents = {x_impl, w_impl};
         if (b_impl) o_impl->parents.push_back(b_impl);
-        o_impl->backward_fn = [x_impl, w_impl, b_impl, o_impl, N, C_in, H, W, C_out, KH, KW, OH, OW, stride, padding]() {
+        o_impl->backward_fn = [x_impl, w_impl, b_impl, o_impl = o_impl.get(), N, C_in, H, W, C_out, KH, KW, OH, OW, stride, padding]() {
             if (x_impl->requires_grad) x_impl->ensure_grad();
             if (w_impl->requires_grad) w_impl->ensure_grad();
             if (b_impl && b_impl->requires_grad) b_impl->ensure_grad();
@@ -141,13 +150,13 @@ Tensor conv2d(const Tensor& input, const Tensor& weight, const Tensor& bias,
                     }
                 }
                 if (w_impl->requires_grad) {
-                    im2col_f32(x_n, C_in, H, W, KH, KW, stride, padding, OH, OW, col_b.data());
+                    im2col_f32(x_n, C_in, H, W, KH, KW, stride, padding, padding, OH, OW, col_b.data());
                     cpu::matmul_f32(dy_n, col_b.data(), w_impl->grad_ptr(), C_out, K, P, false, true, 1.0f, 1.0f);
                 }
                 if (x_impl->requires_grad) {
                     cpu::matmul_f32(w_impl->ptr(), dy_n, dcol.data(), K, P, C_out, true, false, 1.0f, 0.0f);
                     float* dx_n = x_impl->grad_ptr() + static_cast<size_t>(n) * C_in * H * W;
-                    col2im_f32(dcol.data(), C_in, H, W, KH, KW, stride, padding, OH, OW, dx_n);
+                    col2im_f32(dcol.data(), C_in, H, W, KH, KW, stride, padding, padding, OH, OW, dx_n);
                 }
             }
         };
@@ -157,6 +166,14 @@ Tensor conv2d(const Tensor& input, const Tensor& weight, const Tensor& bias,
 
 Tensor conv1d(const Tensor& input, const Tensor& weight, const Tensor& bias,
               int stride, int padding) {
+    if (input.shape().size() != 3 || weight.shape().size() != 3 || input.shape()[1] != weight.shape()[1] ||
+        stride <= 0 || padding < 0 || (bias.impl() && bias.numel() != static_cast<size_t>(weight.shape()[0])))
+        throw std::invalid_argument("conv1d: invalid shapes, stride or padding");
+    for (size_t axis = 2; axis < input.shape().size(); ++axis) {
+        auto extent = input.shape()[axis] + 2LL * padding;
+        if (extent < weight.shape()[axis] || extent > INT32_MAX)
+            throw std::invalid_argument("Invalid padded convolution extent");
+    }
     const int N = static_cast<int>(input.shape()[0]);
     const int C_in = static_cast<int>(input.shape()[1]);
     const int L = static_cast<int>(input.shape()[2]);
@@ -174,7 +191,7 @@ Tensor conv1d(const Tensor& input, const Tensor& weight, const Tensor& bias,
     for (int n = 0; n < N; ++n) {
         const float* x_n = input.data() + static_cast<size_t>(n) * C_in * L;
         float* y_n = out.data() + static_cast<size_t>(n) * C_out * OL;
-        im2col_f32(x_n, C_in, 1, L, 1, KL, stride, padding, 1, OL, col.data());
+        im2col_f32(x_n, C_in, 1, L, 1, KL, stride, 0, padding, 1, OL, col.data());
         cpu::matmul_f32(weight.data(), col.data(), y_n, C_out, OL, K, false, false, 1.0f, 0.0f);
         if (has_bias) {
             const float* bp = bias.data();
@@ -193,7 +210,7 @@ Tensor conv1d(const Tensor& input, const Tensor& weight, const Tensor& bias,
         auto o_impl = out.impl();
         o_impl->parents = {x_impl, w_impl};
         if (b_impl) o_impl->parents.push_back(b_impl);
-        o_impl->backward_fn = [x_impl, w_impl, b_impl, o_impl, N, C_in, L, C_out, KL, OL, stride, padding]() {
+        o_impl->backward_fn = [x_impl, w_impl, b_impl, o_impl = o_impl.get(), N, C_in, L, C_out, KL, OL, stride, padding]() {
             const int K = C_in * KL;
             std::vector<float> col_b(static_cast<size_t>(K) * OL);
             std::vector<float> dcol(static_cast<size_t>(K) * OL);
@@ -214,13 +231,13 @@ Tensor conv1d(const Tensor& input, const Tensor& weight, const Tensor& bias,
                     }
                 }
                 if (w_impl->requires_grad) {
-                    im2col_f32(x_n, C_in, 1, L, 1, KL, stride, padding, 1, OL, col_b.data());
+                    im2col_f32(x_n, C_in, 1, L, 1, KL, stride, 0, padding, 1, OL, col_b.data());
                     cpu::matmul_f32(dy_n, col_b.data(), w_impl->grad_ptr(), C_out, K, OL, false, true, 1.0f, 1.0f);
                 }
                 if (x_impl->requires_grad) {
                     cpu::matmul_f32(w_impl->ptr(), dy_n, dcol.data(), K, OL, C_out, true, false, 1.0f, 0.0f);
                     float* dx_n = x_impl->grad_ptr() + static_cast<size_t>(n) * C_in * L;
-                    col2im_f32(dcol.data(), C_in, 1, L, 1, KL, stride, padding, 1, OL, dx_n);
+                    col2im_f32(dcol.data(), C_in, 1, L, 1, KL, stride, 0, padding, 1, OL, dx_n);
                 }
             }
         };
@@ -229,6 +246,8 @@ Tensor conv1d(const Tensor& input, const Tensor& weight, const Tensor& bias,
 }
 
 Tensor layer_norm(const Tensor& x, const Tensor& gamma, const Tensor& beta, float eps) {
+    if (x.shape().empty() || gamma.numel() != static_cast<size_t>(x.shape().back()) || beta.numel() != gamma.numel() || !(eps > 0))
+        throw std::invalid_argument("layer_norm: invalid affine parameters or epsilon");
     const int cols = static_cast<int>(x.shape().back());
     const int rows = static_cast<int>(x.numel() / static_cast<size_t>(cols));
     bool req = is_grad_enabled() && (x.requires_grad() || gamma.requires_grad() || beta.requires_grad());
@@ -263,7 +282,7 @@ Tensor layer_norm(const Tensor& x, const Tensor& gamma, const Tensor& beta, floa
         auto b_impl = beta.impl();
         auto o_impl = out.impl();
         o_impl->parents = {x_impl, g_impl, b_impl};
-        o_impl->backward_fn = [x_impl, g_impl, b_impl, o_impl, rows, cols, eps]() {
+        o_impl->backward_fn = [x_impl, g_impl, b_impl, o_impl = o_impl.get(), rows, cols, eps]() {
             if (x_impl->requires_grad) x_impl->ensure_grad();
             if (g_impl->requires_grad) g_impl->ensure_grad();
             if (b_impl->requires_grad) b_impl->ensure_grad();
@@ -315,6 +334,9 @@ Tensor layer_norm(const Tensor& x, const Tensor& gamma, const Tensor& beta, floa
 
 Tensor group_norm(const Tensor& x, const Tensor& gamma, const Tensor& beta,
                   int num_groups, float eps) {
+    if (x.shape().size() < 2 || num_groups <= 0 || x.shape()[1] % num_groups ||
+        gamma.numel() != static_cast<size_t>(x.shape()[1]) || beta.numel() != gamma.numel() || !(eps > 0))
+        throw std::invalid_argument("group_norm: invalid channel groups or affine parameters");
     const int N = static_cast<int>(x.shape()[0]);
     const int C = static_cast<int>(x.shape()[1]);
     const int spatial = static_cast<int>(x.numel() / static_cast<size_t>(N * C));
@@ -355,7 +377,7 @@ Tensor group_norm(const Tensor& x, const Tensor& gamma, const Tensor& beta,
         auto b_impl = beta.impl();
         auto o_impl = out.impl();
         o_impl->parents = {x_impl, g_impl, b_impl};
-        o_impl->backward_fn = [x_impl, g_impl, b_impl, o_impl, N, C, spatial, num_groups, cpg, gsize, eps]() {
+        o_impl->backward_fn = [x_impl, g_impl, b_impl, o_impl = o_impl.get(), N, C, spatial, num_groups, cpg, gsize, eps]() {
             if (x_impl->requires_grad) x_impl->ensure_grad();
             if (g_impl->requires_grad) g_impl->ensure_grad();
             if (b_impl->requires_grad) b_impl->ensure_grad();
@@ -426,7 +448,7 @@ Tensor gelu(const Tensor& x) {
         auto x_impl = x.impl();
         auto o_impl = out.impl();
         o_impl->parents = {x_impl};
-        o_impl->backward_fn = [x_impl, o_impl]() {
+        o_impl->backward_fn = [x_impl, o_impl = o_impl.get()]() {
             x_impl->ensure_grad();
             bool gpu_bwd = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
             if (gpu_bwd) {
@@ -464,7 +486,7 @@ Tensor relu(const Tensor& x) {
         auto x_impl = x.impl();
         auto o_impl = out.impl();
         o_impl->parents = {x_impl};
-        o_impl->backward_fn = [x_impl, o_impl]() {
+        o_impl->backward_fn = [x_impl, o_impl = o_impl.get()]() {
             x_impl->ensure_grad();
             bool gpu_bwd = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
             if (gpu_bwd) {
@@ -480,6 +502,8 @@ Tensor relu(const Tensor& x) {
 }
 
 Tensor avg_pool2d(const Tensor& x, int kernel_size, int stride) {
+    if (x.shape().size() != 4 || kernel_size <= 0 || stride <= 0 || kernel_size > x.shape()[2] || kernel_size > x.shape()[3])
+        throw std::invalid_argument("avg_pool2d: invalid input or pooling window");
     const int N = static_cast<int>(x.shape()[0]);
     const int C = static_cast<int>(x.shape()[1]);
     const int H = static_cast<int>(x.shape()[2]);
@@ -511,7 +535,7 @@ Tensor avg_pool2d(const Tensor& x, int kernel_size, int stride) {
         auto x_impl = x.impl();
         auto o_impl = out.impl();
         o_impl->parents = {x_impl};
-        o_impl->backward_fn = [x_impl, o_impl, N, C, H, W, OH, OW, kernel_size, stride, inv_k]() {
+        o_impl->backward_fn = [x_impl, o_impl = o_impl.get(), N, C, H, W, OH, OW, kernel_size, stride, inv_k]() {
             x_impl->ensure_grad();
             for (int n = 0; n < N; ++n) {
                 for (int c = 0; c < C; ++c) {

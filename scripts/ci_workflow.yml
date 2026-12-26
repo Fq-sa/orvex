@@ -1,10 +1,9 @@
 name: Orvex CI
 
-on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
+on: [push, pull_request]
+
+permissions:
+  contents: read
 
 jobs:
   build-and-test:
@@ -13,24 +12,23 @@ jobs:
       matrix:
         os: [macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      OPENBLAS_NUM_THREADS: 1
     steps:
       - uses: actions/checkout@v4
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Install Python deps
-        run: python -m pip install --upgrade pip numpy setuptools wheel
-      - name: Configure and Build C++
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libopenblas0
+      - run: python -m pip install --upgrade pip numpy build
+      - name: Build and test
         run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Release
-          cmake --build build -j
-      - name: Run C++ Audits and Stress Suite
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DORVEX_PORTABLE=ON -DPython3_EXECUTABLE="$(which python)"
+          cmake --build build --parallel 3
+          ctest --test-dir build --output-on-failure --no-tests=error
+      - name: Build wheel from source distribution and test installed package
         run: |
-          ./build/orvex-audit
-          ./build/orvex-ecosystem-audit
-          ./build/orvex-stress-300
-      - name: Build Python Package and Verify
-        run: |
-          pip install --no-build-isolation --no-deps .
-          python -c "import orvex; from orvex.autograd import Tensor, OrvexSCNO; print(orvex.device_name())"
+          python -m build
+          python -m pip install --no-deps dist/*.whl
+          python tests/test_python.py

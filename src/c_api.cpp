@@ -7,10 +7,37 @@
 #include <cmath>
 #include <cstring>
 #include <vector>
+#include <mutex>
+#include <new>
+
+namespace {
+// The C ABI shares scratch storage and backend state, including when ctypes
+// releases the GIL. Serialize each call and unwind the arena on failures.
+std::mutex api_mutex;
+struct CallScope {
+    std::lock_guard<std::mutex> lock{api_mutex};
+    orvex::UnifiedArena::Checkpoint checkpoint = orvex::scratch_arena().save();
+    ~CallScope() { orvex::scratch_arena().restore(checkpoint); }
+};
+
+bool fits(std::initializer_list<int> dims) {
+    size_t count = 1;
+    for (int d : dims) {
+        if (d <= 0 || count > INT32_MAX / static_cast<size_t>(d)) return false;
+        count *= d;
+    }
+    return true;
+}
+
+bool valid_ids(const int32_t* ids, int rows, int vocab) {
+    return fits({rows, vocab}) && std::all_of(ids, ids + rows, [=](auto id) { return id >= 0 && id < vocab; });
+}
+} // namespace
 
 extern "C" {
 
 int orvex_init(void) {
+    std::lock_guard<std::mutex> lock(api_mutex);
     if (orvex::metal::initialize()) return 1;
     if (orvex::cuda::initialize()) return 1;
     if (orvex::hip::initialize()) return 1;
@@ -18,6 +45,7 @@ int orvex_init(void) {
 }
 
 void orvex_device_name(char* out_buf, size_t max_len) {
+    std::lock_guard<std::mutex> lock(api_mutex);
     if (!out_buf || max_len == 0) return;
     orvx_device_info_t info{};
     if (orvex::metal::is_available()) info = orvex::metal::device_info();
@@ -28,10 +56,10 @@ void orvex_device_name(char* out_buf, size_t max_len) {
     out_buf[max_len - 1] = '\0';
 }
 
-int orvex_matmul_f32(const float* A, const float* B, float* C, int M, int N, int K) {
-    if (!A || !B || !C || M <= 0 || N <= 0 || K <= 0) return ORVX_ERR_INVALID;
+int orvex_matmul_f32(const float* A, const float* B, float* C, int M, int N, int K) try {
+    CallScope scope;
+    if (!A || !B || !C || !fits({M, K}) || !fits({K, N}) || !fits({M, N})) return ORVX_ERR_INVALID;
     if (orvex::metal::is_available()) {
-        auto cp = orvex::scratch_arena().save();
         auto ba = orvex::scratch_arena().allocate(static_cast<size_t>(M) * K * sizeof(float));
         auto bb = orvex::scratch_arena().allocate(static_cast<size_t>(K) * N * sizeof(float));
         auto bc = orvex::scratch_arena().allocate(static_cast<size_t>(M) * N * sizeof(float));
@@ -39,7 +67,6 @@ int orvex_matmul_f32(const float* A, const float* B, float* C, int M, int N, int
         std::memcpy(bb.host_ptr, B, bb.size_bytes);
         orvex::metal::matmul_f32(ba, bb, bc, M, N, K);
         std::memcpy(C, bc.host_ptr, bc.size_bytes);
-        orvex::scratch_arena().restore(cp);
         return ORVX_OK;
     }
     if (orvex::cuda::is_available()) {
@@ -74,12 +101,17 @@ int orvex_matmul_f32(const float* A, const float* B, float* C, int M, int N, int
     }
     orvex::cpu::matmul_f32(A, B, C, M, N, K);
     return ORVX_OK;
+} catch (const std::bad_alloc&) {
+    return ORVX_ERR_OOM;
+} catch (...) {
+    return ORVX_ERR_EXEC;
 }
 
-int orvex_fused_swiglu_f32(const float* gate, const float* up, float* out, size_t n) {
+int orvex_fused_swiglu_f32(const float* gate, const float* up, float* out, size_t n) try {
+    CallScope scope;
+    if (!n || n > INT32_MAX) return ORVX_ERR_INVALID;
     if (!gate || !up || !out) return ORVX_ERR_INVALID;
     if (orvex::metal::is_available() && (n & 3) == 0 && n > 0) {
-        auto cp = orvex::scratch_arena().save();
         auto bg = orvex::scratch_arena().allocate(n * sizeof(float));
         auto bu = orvex::scratch_arena().allocate(n * sizeof(float));
         auto bo = orvex::scratch_arena().allocate(n * sizeof(float));
@@ -87,7 +119,6 @@ int orvex_fused_swiglu_f32(const float* gate, const float* up, float* out, size_
         std::memcpy(bu.host_ptr, up, bu.size_bytes);
         orvex::metal::fused_swiglu_f32(bg, bu, bo, n);
         std::memcpy(out, bo.host_ptr, bo.size_bytes);
-        orvex::scratch_arena().restore(cp);
         return ORVX_OK;
     }
     if (orvex::cuda::is_available() && n > 0) {
@@ -118,13 +149,18 @@ int orvex_fused_swiglu_f32(const float* gate, const float* up, float* out, size_
     }
     orvex::cpu::fused_swiglu_f32(gate, up, out, n);
     return ORVX_OK;
+} catch (const std::bad_alloc&) {
+    return ORVX_ERR_OOM;
+} catch (...) {
+    return ORVX_ERR_EXEC;
 }
 
 int orvex_fused_swiglu_backward_f32(const float* gate, const float* up, const float* dy,
-                                    float* dgate, float* dup, size_t n) {
+                                    float* dgate, float* dup, size_t n) try {
+    CallScope scope;
+    if (!n || n > INT32_MAX) return ORVX_ERR_INVALID;
     if (!gate || !up || !dy || !dgate || !dup) return ORVX_ERR_INVALID;
     if (orvex::metal::is_available() && (n & 3) == 0 && n > 0) {
-        auto cp = orvex::scratch_arena().save();
         auto bg = orvex::scratch_arena().allocate(n * sizeof(float));
         auto bu = orvex::scratch_arena().allocate(n * sizeof(float));
         auto bdy = orvex::scratch_arena().allocate(n * sizeof(float));
@@ -138,7 +174,6 @@ int orvex_fused_swiglu_backward_f32(const float* gate, const float* up, const fl
         orvex::metal::fused_swiglu_backward_f32(bg, bu, bdy, bdg, bdu, n);
         std::memcpy(dgate, bdg.host_ptr, bdg.size_bytes);
         std::memcpy(dup, bdu.host_ptr, bdu.size_bytes);
-        orvex::scratch_arena().restore(cp);
         return ORVX_OK;
     }
     std::vector<float> tmp_g(n), tmp_u(n);
@@ -146,14 +181,18 @@ int orvex_fused_swiglu_backward_f32(const float* gate, const float* up, const fl
     orvex::cpu::add_inplace_f32(dgate, tmp_g.data(), n);
     orvex::cpu::add_inplace_f32(dup, tmp_u.data(), n);
     return ORVX_OK;
+} catch (const std::bad_alloc&) {
+    return ORVX_ERR_OOM;
+} catch (...) {
+    return ORVX_ERR_EXEC;
 }
 
 int orvex_rms_norm_f32(const float* x, const float* weight, float* out,
-                       int rows, int cols, float eps) {
-    if (!x || !weight || !out || rows <= 0 || cols <= 0) return ORVX_ERR_INVALID;
+                       int rows, int cols, float eps) try {
+    CallScope scope;
+    if (!x || !weight || !out || !fits({rows, cols}) || !(eps > 0) || !std::isfinite(eps)) return ORVX_ERR_INVALID;
     size_t n = static_cast<size_t>(rows) * cols;
     if (orvex::metal::is_available()) {
-        auto cp = orvex::scratch_arena().save();
         auto bx = orvex::scratch_arena().allocate(n * sizeof(float));
         auto bw = orvex::scratch_arena().allocate(static_cast<size_t>(cols) * sizeof(float));
         auto bo = orvex::scratch_arena().allocate(n * sizeof(float));
@@ -161,7 +200,6 @@ int orvex_rms_norm_f32(const float* x, const float* weight, float* out,
         std::memcpy(bw.host_ptr, weight, bw.size_bytes);
         orvex::metal::rms_norm_f32(bx, bw, bo, rows, cols, eps);
         std::memcpy(out, bo.host_ptr, bo.size_bytes);
-        orvex::scratch_arena().restore(cp);
         return ORVX_OK;
     }
     if (orvex::cuda::is_available()) {
@@ -192,14 +230,18 @@ int orvex_rms_norm_f32(const float* x, const float* weight, float* out,
     }
     orvex::cpu::rms_norm_f32(x, weight, out, rows, cols, eps);
     return ORVX_OK;
+} catch (const std::bad_alloc&) {
+    return ORVX_ERR_OOM;
+} catch (...) {
+    return ORVX_ERR_EXEC;
 }
 
 int orvex_rms_norm_backward_f32(const float* x, const float* weight, const float* dy,
-                                float* dx, float* dweight, int rows, int cols, float eps) {
-    if (!x || !weight || !dy || !dx || !dweight || rows <= 0 || cols <= 0) return ORVX_ERR_INVALID;
+                                float* dx, float* dweight, int rows, int cols, float eps) try {
+    CallScope scope;
+    if (!x || !weight || !dy || !dx || !dweight || !fits({rows, cols}) || !(eps > 0) || !std::isfinite(eps)) return ORVX_ERR_INVALID;
     size_t n = static_cast<size_t>(rows) * cols;
     if (orvex::metal::is_available()) {
-        auto cp = orvex::scratch_arena().save();
         auto bx = orvex::scratch_arena().allocate(n * sizeof(float));
         auto bw = orvex::scratch_arena().allocate(static_cast<size_t>(cols) * sizeof(float));
         auto bdy = orvex::scratch_arena().allocate(n * sizeof(float));
@@ -213,7 +255,6 @@ int orvex_rms_norm_backward_f32(const float* x, const float* weight, const float
         orvex::metal::rms_norm_backward_f32(bx, bw, bdy, bdx, bdw, rows, cols, eps);
         std::memcpy(dx, bdx.host_ptr, bdx.size_bytes);
         std::memcpy(dweight, bdw.host_ptr, bdw.size_bytes);
-        orvex::scratch_arena().restore(cp);
         return ORVX_OK;
     }
     std::vector<float> tdx(n), tdw(cols);
@@ -221,14 +262,18 @@ int orvex_rms_norm_backward_f32(const float* x, const float* weight, const float
     orvex::cpu::add_inplace_f32(dx, tdx.data(), n);
     orvex::cpu::add_inplace_f32(dweight, tdw.data(), static_cast<size_t>(cols));
     return ORVX_OK;
+} catch (const std::bad_alloc&) {
+    return ORVX_ERR_OOM;
+} catch (...) {
+    return ORVX_ERR_EXEC;
 }
 
 int orvex_causal_attention_f32(const float* Q, const float* K, const float* V, float* O,
-                               int seq_len, int num_heads, int head_dim) {
-    if (!Q || !K || !V || !O || seq_len <= 0 || num_heads <= 0 || head_dim <= 0) return ORVX_ERR_INVALID;
+                               int seq_len, int num_heads, int head_dim) try {
+    CallScope scope;
+    if (!Q || !K || !V || !O || !fits({seq_len, num_heads, head_dim})) return ORVX_ERR_INVALID;
     size_t n = static_cast<size_t>(seq_len) * num_heads * head_dim;
     if (orvex::metal::is_available() && head_dim <= 1024) {
-        auto cp = orvex::scratch_arena().save();
         auto bq = orvex::scratch_arena().allocate(n * sizeof(float));
         auto bk = orvex::scratch_arena().allocate(n * sizeof(float));
         auto bv = orvex::scratch_arena().allocate(n * sizeof(float));
@@ -238,7 +283,6 @@ int orvex_causal_attention_f32(const float* Q, const float* K, const float* V, f
         std::memcpy(bv.host_ptr, V, bv.size_bytes);
         orvex::metal::causal_attention_f32(bq, bk, bv, bo, seq_len, num_heads, head_dim);
         std::memcpy(O, bo.host_ptr, bo.size_bytes);
-        orvex::scratch_arena().restore(cp);
         return ORVX_OK;
     }
     if (orvex::cuda::is_available() && head_dim <= 1024) {
@@ -273,15 +317,19 @@ int orvex_causal_attention_f32(const float* Q, const float* K, const float* V, f
     }
     orvex::cpu::causal_attention_f32(Q, K, V, O, seq_len, num_heads, head_dim);
     return ORVX_OK;
+} catch (const std::bad_alloc&) {
+    return ORVX_ERR_OOM;
+} catch (...) {
+    return ORVX_ERR_EXEC;
 }
 
 int orvex_causal_attention_backward_f32(const float* Q, const float* K, const float* V,
                                         const float* dO, float* dQ, float* dK, float* dV,
-                                        int seq_len, int num_heads, int head_dim) {
-    if (!Q || !K || !V || !dO || !dQ || !dK || !dV || seq_len <= 0 || num_heads <= 0 || head_dim <= 0) return ORVX_ERR_INVALID;
+                                        int seq_len, int num_heads, int head_dim) try {
+    CallScope scope;
+    if (!Q || !K || !V || !dO || !dQ || !dK || !dV || !fits({seq_len, num_heads, head_dim})) return ORVX_ERR_INVALID;
     size_t n = static_cast<size_t>(seq_len) * num_heads * head_dim;
     if (orvex::metal::is_available() && head_dim <= 1024) {
-        auto cp = orvex::scratch_arena().save();
         auto bq = orvex::scratch_arena().allocate(n * sizeof(float));
         auto bk = orvex::scratch_arena().allocate(n * sizeof(float));
         auto bv = orvex::scratch_arena().allocate(n * sizeof(float));
@@ -300,23 +348,26 @@ int orvex_causal_attention_backward_f32(const float* Q, const float* K, const fl
         std::memcpy(dQ, bdq.host_ptr, bdq.size_bytes);
         std::memcpy(dK, bdk.host_ptr, bdk.size_bytes);
         std::memcpy(dV, bdv.host_ptr, bdv.size_bytes);
-        orvex::scratch_arena().restore(cp);
         return ORVX_OK;
     }
     orvex::cpu::causal_attention_backward_f32(Q, K, V, dO, dQ, dK, dV, seq_len, num_heads, head_dim);
     return ORVX_OK;
+} catch (const std::bad_alloc&) {
+    return ORVX_ERR_OOM;
+} catch (...) {
+    return ORVX_ERR_EXEC;
 }
 
-int orvex_apply_rope_f32(float* x, int seq_len, int num_heads, int head_dim, float theta) {
-    if (!x || seq_len <= 0 || num_heads <= 0 || head_dim <= 0) return ORVX_ERR_INVALID;
+int orvex_apply_rope_f32(float* x, int seq_len, int num_heads, int head_dim, float theta) try {
+    CallScope scope;
+    if (head_dim % 2 || !(theta > 0) || !std::isfinite(theta)) return ORVX_ERR_INVALID;
+    if (!x || !fits({seq_len, num_heads, head_dim})) return ORVX_ERR_INVALID;
     size_t n = static_cast<size_t>(seq_len) * num_heads * head_dim;
     if (orvex::metal::is_available() && (n & 3) == 0) {
-        auto cp = orvex::scratch_arena().save();
         auto bx = orvex::scratch_arena().allocate(n * sizeof(float));
         std::memcpy(bx.host_ptr, x, bx.size_bytes);
         orvex::metal::apply_rope_f32(bx, seq_len, num_heads, head_dim, theta);
         std::memcpy(x, bx.host_ptr, bx.size_bytes);
-        orvex::scratch_arena().restore(cp);
         return ORVX_OK;
     }
     if (orvex::cuda::is_available()) {
@@ -339,18 +390,22 @@ int orvex_apply_rope_f32(float* x, int seq_len, int num_heads, int head_dim, flo
     }
     orvex::cpu::apply_rope_f32(x, seq_len, num_heads, head_dim, theta);
     return ORVX_OK;
+} catch (const std::bad_alloc&) {
+    return ORVX_ERR_OOM;
+} catch (...) {
+    return ORVX_ERR_EXEC;
 }
 
-int orvex_apply_rope_backward_f32(float* dx, int seq_len, int num_heads, int head_dim, float theta) {
-    if (!dx || seq_len <= 0 || num_heads <= 0 || head_dim <= 0) return ORVX_ERR_INVALID;
+int orvex_apply_rope_backward_f32(float* dx, int seq_len, int num_heads, int head_dim, float theta) try {
+    CallScope scope;
+    if (head_dim % 2 || !(theta > 0) || !std::isfinite(theta)) return ORVX_ERR_INVALID;
+    if (!dx || !fits({seq_len, num_heads, head_dim})) return ORVX_ERR_INVALID;
     size_t n = static_cast<size_t>(seq_len) * num_heads * head_dim;
     if (orvex::metal::is_available() && (n & 3) == 0) {
-        auto cp = orvex::scratch_arena().save();
         auto bx = orvex::scratch_arena().allocate(n * sizeof(float));
         std::memcpy(bx.host_ptr, dx, bx.size_bytes);
         orvex::metal::apply_rope_backward_f32(bx, seq_len, num_heads, head_dim, theta);
         std::memcpy(dx, bx.host_ptr, bx.size_bytes);
-        orvex::scratch_arena().restore(cp);
         return ORVX_OK;
     }
     if (orvex::cuda::is_available()) {
@@ -373,14 +428,18 @@ int orvex_apply_rope_backward_f32(float* dx, int seq_len, int num_heads, int hea
     }
     orvex::cpu::apply_rope_backward_f32(dx, seq_len, num_heads, head_dim, theta);
     return ORVX_OK;
+} catch (const std::bad_alloc&) {
+    return ORVX_ERR_OOM;
+} catch (...) {
+    return ORVX_ERR_EXEC;
 }
 
 int orvex_layer_norm_f32(const float* x, const float* gamma, const float* beta,
-                         float* out, int rows, int cols, float eps) {
-    if (!x || !gamma || !beta || !out || rows <= 0 || cols <= 0) return ORVX_ERR_INVALID;
+                         float* out, int rows, int cols, float eps) try {
+    CallScope scope;
+    if (!x || !gamma || !beta || !out || !fits({rows, cols}) || !(eps > 0) || !std::isfinite(eps)) return ORVX_ERR_INVALID;
     size_t n = static_cast<size_t>(rows) * cols;
     if (orvex::metal::is_available()) {
-        auto cp = orvex::scratch_arena().save();
         auto bx = orvex::scratch_arena().allocate(n * sizeof(float));
         auto bg = orvex::scratch_arena().allocate(static_cast<size_t>(cols) * sizeof(float));
         auto bb = orvex::scratch_arena().allocate(static_cast<size_t>(cols) * sizeof(float));
@@ -390,7 +449,6 @@ int orvex_layer_norm_f32(const float* x, const float* gamma, const float* beta,
         std::memcpy(bb.host_ptr, beta, bb.size_bytes);
         orvex::metal::layer_norm_f32(bx, bg, bb, bo, rows, cols, eps);
         std::memcpy(out, bo.host_ptr, bo.size_bytes);
-        orvex::scratch_arena().restore(cp);
         return ORVX_OK;
     }
     if (orvex::cuda::is_available()) {
@@ -419,15 +477,19 @@ int orvex_layer_norm_f32(const float* x, const float* gamma, const float* beta,
         for (int c = 0; c < cols; ++c) yr[c] = (xr[c] - mean) * inv_std * gamma[c] + beta[c];
     }
     return ORVX_OK;
+} catch (const std::bad_alloc&) {
+    return ORVX_ERR_OOM;
+} catch (...) {
+    return ORVX_ERR_EXEC;
 }
 
 int orvex_layer_norm_backward_f32(const float* x, const float* gamma, const float* dy,
                                   float* dx, float* dgamma, float* dbeta,
-                                  int rows, int cols, float eps) {
-    if (!x || !gamma || !dy || rows <= 0 || cols <= 0) return ORVX_ERR_INVALID;
+                                  int rows, int cols, float eps) try {
+    CallScope scope;
+    if (!x || !gamma || !dy || !fits({rows, cols}) || !(eps > 0) || !std::isfinite(eps)) return ORVX_ERR_INVALID;
     size_t n = static_cast<size_t>(rows) * cols;
     if (orvex::metal::is_available()) {
-        auto cp = orvex::scratch_arena().save();
         auto bx = orvex::scratch_arena().allocate(n * sizeof(float));
         auto bg = orvex::scratch_arena().allocate(static_cast<size_t>(cols) * sizeof(float));
         auto bdy = orvex::scratch_arena().allocate(n * sizeof(float));
@@ -442,7 +504,6 @@ int orvex_layer_norm_backward_f32(const float* x, const float* gamma, const floa
         if (dx) std::memcpy(dx, bdx.host_ptr, bdx.size_bytes);
         if (dgamma) std::memcpy(dgamma, bdg.host_ptr, bdg.size_bytes);
         if (dbeta) std::memcpy(dbeta, bdb.host_ptr, bdb.size_bytes);
-        orvex::scratch_arena().restore(cp);
         return ORVX_OK;
     }
     for (int r = 0; r < rows; ++r) {
@@ -473,18 +534,22 @@ int orvex_layer_norm_backward_f32(const float* x, const float* gamma, const floa
         }
     }
     return ORVX_OK;
+} catch (const std::bad_alloc&) {
+    return ORVX_ERR_OOM;
+} catch (...) {
+    return ORVX_ERR_EXEC;
 }
 
-int orvex_gelu_f32(const float* x, float* out, size_t n) {
+int orvex_gelu_f32(const float* x, float* out, size_t n) try {
+    CallScope scope;
+    if (!n || n > INT32_MAX) return ORVX_ERR_INVALID;
     if (!x || !out) return ORVX_ERR_INVALID;
     if (orvex::metal::is_available() && n > 0) {
-        auto cp = orvex::scratch_arena().save();
         auto bx = orvex::scratch_arena().allocate(n * sizeof(float));
         auto bo = orvex::scratch_arena().allocate(n * sizeof(float));
         std::memcpy(bx.host_ptr, x, bx.size_bytes);
         orvex::metal::gelu_f32(bx, bo, n);
         std::memcpy(out, bo.host_ptr, bo.size_bytes);
-        orvex::scratch_arena().restore(cp);
         return ORVX_OK;
     }
     if (orvex::cuda::is_available() && n > 0) {
@@ -503,12 +568,17 @@ int orvex_gelu_f32(const float* x, float* out, size_t n) {
         out[i] = 0.5f * v * (1.0f + std::tanh(kSqrt2OverPi * (v + 0.044715f * v * v * v)));
     }
     return ORVX_OK;
+} catch (const std::bad_alloc&) {
+    return ORVX_ERR_OOM;
+} catch (...) {
+    return ORVX_ERR_EXEC;
 }
 
-int orvex_gelu_backward_f32(const float* x, const float* dy, float* dx, size_t n) {
+int orvex_gelu_backward_f32(const float* x, const float* dy, float* dx, size_t n) try {
+    CallScope scope;
+    if (!n || n > INT32_MAX) return ORVX_ERR_INVALID;
     if (!x || !dy || !dx) return ORVX_ERR_INVALID;
     if (orvex::metal::is_available() && n > 0) {
-        auto cp = orvex::scratch_arena().save();
         auto bx = orvex::scratch_arena().allocate(n * sizeof(float));
         auto bdy = orvex::scratch_arena().allocate(n * sizeof(float));
         auto bdx = orvex::scratch_arena().allocate(n * sizeof(float));
@@ -517,7 +587,6 @@ int orvex_gelu_backward_f32(const float* x, const float* dy, float* dx, size_t n
         std::memcpy(bdx.host_ptr, dx, bdx.size_bytes);
         orvex::metal::gelu_backward_f32(bx, bdy, bdx, n);
         std::memcpy(dx, bdx.host_ptr, bdx.size_bytes);
-        orvex::scratch_arena().restore(cp);
         return ORVX_OK;
     }
     constexpr float c0 = 0.7978845608f, c1 = 0.044715f;
@@ -530,17 +599,24 @@ int orvex_gelu_backward_f32(const float* x, const float* dy, float* dx, size_t n
         dx[i] += dy[i] * (0.5f * (1.0f + t) + 0.5f * v * sech2 * d_inner);
     }
     return ORVX_OK;
+} catch (const std::bad_alloc&) {
+    return ORVX_ERR_OOM;
+} catch (...) {
+    return ORVX_ERR_EXEC;
 }
 
 int orvex_conv2d_f32(const float* input, const float* weight, const float* bias, float* out,
-                     int N, int C_in, int H, int W, int C_out, int KH, int KW, int stride, int padding) {
+                     int N, int C_in, int H, int W, int C_out, int KH, int KW, int stride, int padding) try {
+    CallScope scope;
     if (!input || !weight || !out) return ORVX_ERR_INVALID;
+    if (stride < 1 || padding < 0 || !fits({N, C_in, H, W}) || !fits({C_out, C_in, KH, KW}) ||
+        H + 2LL * padding > INT32_MAX || W + 2LL * padding > INT32_MAX ||
+        H + 2LL * padding < KH || W + 2LL * padding < KW) return ORVX_ERR_INVALID;
     int OH = (H + 2 * padding - KH) / stride + 1;
     int OW = (W + 2 * padding - KW) / stride + 1;
-    if (OH <= 0 || OW <= 0) return ORVX_ERR_INVALID;
+    if (!fits({N, C_out, OH, OW})) return ORVX_ERR_INVALID;
     size_t out_n = static_cast<size_t>(N) * C_out * OH * OW;
     if (orvex::metal::is_available()) {
-        auto cp = orvex::scratch_arena().save();
         auto bi = orvex::scratch_arena().allocate(static_cast<size_t>(N) * C_in * H * W * sizeof(float));
         auto bw = orvex::scratch_arena().allocate(static_cast<size_t>(C_out) * C_in * KH * KW * sizeof(float));
         auto bo = orvex::scratch_arena().allocate(out_n * sizeof(float));
@@ -555,7 +631,6 @@ int orvex_conv2d_f32(const float* input, const float* weight, const float* bias,
         }
         orvex::metal::conv2d_f32(bi, bw, b_ptr, bo, N, C_in, H, W, C_out, KH, KW, stride, padding);
         std::memcpy(out, bo.host_ptr, bo.size_bytes);
-        orvex::scratch_arena().restore(cp);
         return ORVX_OK;
     }
     for (int n = 0; n < N; ++n) {
@@ -582,20 +657,27 @@ int orvex_conv2d_f32(const float* input, const float* weight, const float* bias,
         }
     }
     return ORVX_OK;
+} catch (const std::bad_alloc&) {
+    return ORVX_ERR_OOM;
+} catch (...) {
+    return ORVX_ERR_EXEC;
 }
 
 int orvex_conv2d_backward_f32(const float* input, const float* weight, const float* dy,
                               float* dx, float* dw, float* db,
-                              int N, int C_in, int H, int W, int C_out, int KH, int KW, int stride, int padding) {
+                              int N, int C_in, int H, int W, int C_out, int KH, int KW, int stride, int padding) try {
+    CallScope scope;
     if (!input || !weight || !dy) return ORVX_ERR_INVALID;
+    if (stride < 1 || padding < 0 || !fits({N, C_in, H, W}) || !fits({C_out, C_in, KH, KW}) ||
+        H + 2LL * padding > INT32_MAX || W + 2LL * padding > INT32_MAX ||
+        H + 2LL * padding < KH || W + 2LL * padding < KW) return ORVX_ERR_INVALID;
     int OH = (H + 2 * padding - KH) / stride + 1;
     int OW = (W + 2 * padding - KW) / stride + 1;
-    if (OH <= 0 || OW <= 0) return ORVX_ERR_INVALID;
+    if (!fits({N, C_out, OH, OW})) return ORVX_ERR_INVALID;
     size_t in_n = static_cast<size_t>(N) * C_in * H * W;
     size_t w_n = static_cast<size_t>(C_out) * C_in * KH * KW;
     size_t dy_n = static_cast<size_t>(N) * C_out * OH * OW;
     if (orvex::metal::is_available()) {
-        auto cp = orvex::scratch_arena().save();
         auto bi = orvex::scratch_arena().allocate(in_n * sizeof(float));
         auto bw = orvex::scratch_arena().allocate(w_n * sizeof(float));
         auto bdy = orvex::scratch_arena().allocate(dy_n * sizeof(float));
@@ -611,7 +693,6 @@ int orvex_conv2d_backward_f32(const float* input, const float* weight, const flo
         if (dx) std::memcpy(dx, bdx.host_ptr, bdx.size_bytes);
         if (dw) std::memcpy(dw, bdw.host_ptr, bdw.size_bytes);
         if (db) std::memcpy(db, bdb.host_ptr, bdb.size_bytes);
-        orvex::scratch_arena().restore(cp);
         return ORVX_OK;
     }
     for (int n = 0; n < N; ++n) {
@@ -639,14 +720,18 @@ int orvex_conv2d_backward_f32(const float* input, const float* weight, const flo
         }
     }
     return ORVX_OK;
+} catch (const std::bad_alloc&) {
+    return ORVX_ERR_OOM;
+} catch (...) {
+    return ORVX_ERR_EXEC;
 }
 
 int orvex_cross_entropy_f32(const float* logits, const int32_t* targets,
-                            float* loss_out, int rows, int vocab_size) {
-    if (!logits || !targets || !loss_out || rows <= 0 || vocab_size <= 0) return ORVX_ERR_INVALID;
+                            float* loss_out, int rows, int vocab_size) try {
+    CallScope scope;
+    if (!logits || !targets || !loss_out || !valid_ids(targets, rows, vocab_size)) return ORVX_ERR_INVALID;
     size_t n = static_cast<size_t>(rows) * vocab_size;
     if (orvex::metal::is_available()) {
-        auto cp = orvex::scratch_arena().save();
         auto bl = orvex::scratch_arena().allocate(n * sizeof(float));
         auto bt = orvex::scratch_arena().allocate(static_cast<size_t>(rows) * sizeof(int32_t));
         auto brl = orvex::scratch_arena().allocate(static_cast<size_t>(rows) * sizeof(float));
@@ -657,19 +742,22 @@ int orvex_cross_entropy_f32(const float* logits, const int32_t* targets,
         const float* rl = static_cast<const float*>(brl.host_ptr);
         for (int r = 0; r < rows; ++r) s += rl[r];
         *loss_out = static_cast<float>(s / rows);
-        orvex::scratch_arena().restore(cp);
         return ORVX_OK;
     }
     orvex::cpu::cross_entropy_f32(logits, targets, loss_out, nullptr, rows, vocab_size);
     return ORVX_OK;
+} catch (const std::bad_alloc&) {
+    return ORVX_ERR_OOM;
+} catch (...) {
+    return ORVX_ERR_EXEC;
 }
 
 int orvex_cross_entropy_backward_f32(const float* logits, const int32_t* targets,
-                                     float* loss_out, float* dlogits, int rows, int vocab_size) {
-    if (!logits || !targets || !loss_out || !dlogits || rows <= 0 || vocab_size <= 0) return ORVX_ERR_INVALID;
+                                     float* loss_out, float* dlogits, int rows, int vocab_size) try {
+    CallScope scope;
+    if (!logits || !targets || !loss_out || !dlogits || !valid_ids(targets, rows, vocab_size)) return ORVX_ERR_INVALID;
     size_t n = static_cast<size_t>(rows) * vocab_size;
     if (orvex::metal::is_available()) {
-        auto cp = orvex::scratch_arena().save();
         auto bl = orvex::scratch_arena().allocate(n * sizeof(float));
         auto bt = orvex::scratch_arena().allocate(static_cast<size_t>(rows) * sizeof(int32_t));
         auto brl = orvex::scratch_arena().allocate(static_cast<size_t>(rows) * sizeof(float));
@@ -683,24 +771,28 @@ int orvex_cross_entropy_backward_f32(const float* logits, const int32_t* targets
         for (int r = 0; r < rows; ++r) s += rl[r];
         *loss_out = static_cast<float>(s / rows);
         std::memcpy(dlogits, bdl.host_ptr, bdl.size_bytes);
-        orvex::scratch_arena().restore(cp);
         return ORVX_OK;
     }
     orvex::cpu::cross_entropy_f32(logits, targets, loss_out, dlogits, rows, vocab_size);
     return ORVX_OK;
+} catch (const std::bad_alloc&) {
+    return ORVX_ERR_OOM;
+} catch (...) {
+    return ORVX_ERR_EXEC;
 }
 
 int orvex_grpo_loss_f32(const float* policy_logits, const float* old_logprobs,
                         const float* ref_logprobs, const int32_t* actions,
                         const float* advantages, float* dlogits,
                         float* out_loss, float* out_kl,
-                        int rows, int vocab_size, float clip_eps, float kl_coef) {
-    if (!policy_logits || !old_logprobs || !ref_logprobs || !actions || !advantages || rows <= 0 || vocab_size <= 0) {
+                        int rows, int vocab_size, float clip_eps, float kl_coef) try {
+    CallScope scope;
+    if (!policy_logits || !old_logprobs || !ref_logprobs || !actions || !advantages || !valid_ids(actions, rows, vocab_size) ||
+        !(clip_eps >= 0 && clip_eps <= 1) || !(kl_coef >= 0) || !std::isfinite(kl_coef)) {
         return ORVX_ERR_INVALID;
     }
     size_t n = static_cast<size_t>(rows) * vocab_size;
     if (orvex::metal::is_available()) {
-        auto cp = orvex::scratch_arena().save();
         auto bl = orvex::scratch_arena().allocate(n * sizeof(float));
         auto bo = orvex::scratch_arena().allocate(static_cast<size_t>(rows) * sizeof(float));
         auto br = orvex::scratch_arena().allocate(static_cast<size_t>(rows) * sizeof(float));
@@ -727,20 +819,26 @@ int orvex_grpo_loss_f32(const float* policy_logits, const float* old_logprobs,
         if (out_loss) *out_loss = static_cast<float>(sl / rows);
         if (out_kl) *out_kl = static_cast<float>(sk / rows);
         if (dlogits) std::memcpy(dlogits, bdl.host_ptr, bdl.size_bytes);
-        orvex::scratch_arena().restore(cp);
         return ORVX_OK;
     }
     orvex::cpu::grpo_loss_f32(policy_logits, old_logprobs, ref_logprobs, actions, advantages,
                               dlogits, out_loss, out_kl, rows, vocab_size, clip_eps, kl_coef);
     return ORVX_OK;
+} catch (const std::bad_alloc&) {
+    return ORVX_ERR_OOM;
+} catch (...) {
+    return ORVX_ERR_EXEC;
 }
 
 int orvex_fused_adamw_f32(float* param, const float* grad, float* m, float* v,
                           size_t n, float lr, float beta1, float beta2,
-                          float eps, float weight_decay, int step) {
+                          float eps, float weight_decay, int step) try {
+    CallScope scope;
+    if (!n || n > INT32_MAX) return ORVX_ERR_INVALID;
+    if (!(lr >= 0) || !(beta1 >= 0 && beta1 < 1) || !(beta2 >= 0 && beta2 < 1) ||
+        !(eps > 0) || !(weight_decay >= 0) || !std::isfinite(lr + eps + weight_decay)) return ORVX_ERR_INVALID;
     if (!param || !grad || !m || !v || step <= 0) return ORVX_ERR_INVALID;
     if (orvex::metal::is_available() && (n & 3) == 0 && n > 0) {
-        auto cp = orvex::scratch_arena().save();
         auto bp = orvex::scratch_arena().allocate(n * sizeof(float));
         auto bg = orvex::scratch_arena().allocate(n * sizeof(float));
         auto bm = orvex::scratch_arena().allocate(n * sizeof(float));
@@ -753,15 +851,19 @@ int orvex_fused_adamw_f32(float* param, const float* grad, float* m, float* v,
         std::memcpy(param, bp.host_ptr, bp.size_bytes);
         std::memcpy(m, bm.host_ptr, bm.size_bytes);
         std::memcpy(v, bv.host_ptr, bv.size_bytes);
-        orvex::scratch_arena().restore(cp);
         return ORVX_OK;
     }
     orvex::cpu::fused_adamw_f32(param, grad, m, v, n, lr, beta1, beta2, eps, weight_decay, step);
     return ORVX_OK;
+} catch (const std::bad_alloc&) {
+    return ORVX_ERR_OOM;
+} catch (...) {
+    return ORVX_ERR_EXEC;
 }
 
-int orvex_emit_kernel(int target_backend, char* out_src, size_t max_len) {
-    if (!out_src || max_len == 0) return ORVX_ERR_INVALID;
+int orvex_emit_kernel(int target_backend, char* out_src, size_t max_len) try {
+    CallScope scope;
+    if (!out_src || max_len == 0 || target_backend < ORVX_BACKEND_METAL || target_backend > ORVX_BACKEND_WGSL) return ORVX_ERR_INVALID;
     orvex::EGraphIR ir;
     auto g = ir.add_input({1024, 1024}, "gate");
     auto u = ir.add_input({1024, 1024}, "up");
@@ -775,9 +877,14 @@ int orvex_emit_kernel(int target_backend, char* out_src, size_t max_len) {
     auto opt = ir.optimize(root);
     auto k = orvex::KernelCodegen::emit_fused_elementwise(
         ir, opt, static_cast<orvx_backend_t>(target_backend));
+    if (k.source_code.empty() || k.source_code.size() >= max_len) return ORVX_ERR_INVALID;
     std::strncpy(out_src, k.source_code.c_str(), max_len - 1);
     out_src[max_len - 1] = '\0';
     return ORVX_OK;
+} catch (const std::bad_alloc&) {
+    return ORVX_ERR_OOM;
+} catch (...) {
+    return ORVX_ERR_EXEC;
 }
 
 }

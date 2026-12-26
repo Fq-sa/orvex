@@ -2,6 +2,7 @@
 #include "orvex/arena.hpp"
 #include "orvex/backends.hpp"
 #include "orvex/io.hpp"
+#include "json.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -95,13 +96,15 @@ static void q4_bwd_dx_cpu(const float* dY, const Q4Weight& w, float* dX, int M) 
 }
 
 Tensor q4_linear(const Tensor& x, const Q4Weight& w, const hf::LoRAAdapter* lora) {
+    if (x.shape().size() != 2 || x.shape()[1] != w.K || !w.valid())
+        throw std::invalid_argument("Invalid Q4 linear input or weight");
     const int M = static_cast<int>(x.shape()[0]);
     const int N = w.N;
     const int K = w.K;
     bool req_x = is_grad_enabled() && x.requires_grad();
     Tensor base = Tensor::empty({M, N}, req_x, false);
 
-    if (metal::is_available()) {
+    if (metal::in_graph() || RooflineRouter::choose_backend(0, 0, true) == ORVX_BACKEND_METAL) {
         metal::matmul_q4_f32(x.buffer(), w.packed, w.scales, base.buffer(), M, N, K);
     } else {
         q4_matmul_cpu(x.data(), w, base.data(), M);
@@ -111,9 +114,9 @@ Tensor q4_linear(const Tensor& x, const Q4Weight& w, const hf::LoRAAdapter* lora
         auto x_impl = x.impl();
         auto b_impl = base.impl();
         b_impl->parents = {x_impl};
-        b_impl->backward_fn = [x_impl, b_impl, w, M, N, K]() {
+        b_impl->backward_fn = [x_impl, b_impl = b_impl.get(), w, M, N, K]() {
             x_impl->ensure_grad();
-            if (metal::is_available()) {
+            if (metal::in_graph() || RooflineRouter::choose_backend(0, 0, true) == ORVX_BACKEND_METAL) {
                 metal::matmul_q4_backward_dx_f32(b_impl->grad, w.packed, w.scales, x_impl->grad, M, N, K);
             } else {
                 q4_bwd_dx_cpu(b_impl->grad_ptr(), w, x_impl->grad_ptr(), M);
@@ -137,7 +140,7 @@ Tensor q4_linear(const Tensor& x, const Q4Weight& w, const hf::LoRAAdapter* lora
         auto d_impl = delta.impl();
         auto s_impl = scaled.impl();
         s_impl->parents = {d_impl};
-        s_impl->backward_fn = [d_impl, s_impl, sc]() {
+        s_impl->backward_fn = [d_impl, s_impl = s_impl.get(), sc]() {
             d_impl->ensure_grad();
             bool gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
             if (gpu) {
@@ -221,7 +224,7 @@ static Tensor depthwise_causal_conv1d_silu(const Tensor& x, const Tensor& w, int
         auto w_impl = w.impl();
         auto o_impl = out.impl();
         o_impl->parents = {x_impl};
-        o_impl->backward_fn = [x_impl, w_impl, o_impl, pre_buf, S, C, K]() {
+        o_impl->backward_fn = [x_impl, w_impl, o_impl = o_impl.get(), pre_buf, S, C, K]() {
             x_impl->ensure_grad();
             bool gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
             if (gpu) {
@@ -356,7 +359,7 @@ static Tensor gated_deltanet_op(const Tensor& qkv_act, const Tensor& z,
         auto nw_impl = norm_w.impl();
         auto o_impl = out.impl();
         o_impl->parents = {qkv_impl, z_impl, a_impl, b_impl};
-        o_impl->backward_fn = [qkv_impl, z_impl, a_impl, b_impl, al_impl, dt_impl, nw_impl, o_impl, raw_out_buf,
+        o_impl->backward_fn = [qkv_impl, z_impl, a_impl, b_impl, al_impl, dt_impl, nw_impl, o_impl = o_impl.get(), raw_out_buf,
                                S, n_kh, kd, n_vh, vd, q_dim, k_dim, v_dim, total_qkv, ratio, q_scale, eps]() {
             if (qkv_impl->requires_grad) qkv_impl->ensure_grad();
             if (z_impl->requires_grad) z_impl->ensure_grad();
@@ -599,7 +602,7 @@ static Tensor head_rms_norm_partial_rope(const Tensor& x, const Tensor& w,
         auto w_impl = w.impl();
         auto o_impl = out.impl();
         o_impl->parents = {x_impl};
-        o_impl->backward_fn = [x_impl, w_impl, o_impl, inv_buf, S, num_heads, head_dim, rotary_dim, theta, D]() {
+        o_impl->backward_fn = [x_impl, w_impl, o_impl = o_impl.get(), inv_buf, S, num_heads, head_dim, rotary_dim, theta, D]() {
             x_impl->ensure_grad();
             bool gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
             if (gpu && head_dim <= 512) {
@@ -661,7 +664,7 @@ static Tensor expand_kv_gqa(const Tensor& kv, int seq_len, int n_kvh, int n_h, i
         auto k_impl = kv.impl();
         auto o_impl = out.impl();
         o_impl->parents = {k_impl};
-        o_impl->backward_fn = [k_impl, o_impl, seq_len, n_h, hd, rep, dm, kvd]() {
+        o_impl->backward_fn = [k_impl, o_impl = o_impl.get(), seq_len, n_h, hd, rep, dm, kvd]() {
             k_impl->ensure_grad();
             for (int s = 0; s < seq_len; ++s) {
                 for (int h = 0; h < n_h; ++h) {
@@ -685,94 +688,60 @@ static void adjust_norm_plus_one(Tensor& t) {
     }
 }
 
-struct ManifestEntry {
-    std::string kind;
-    std::vector<int64_t> shape;
-    size_t packed_offset = 0, packed_bytes = 0;
-    size_t scales_offset = 0, scales_bytes = 0;
-    size_t offset = 0, bytes = 0;
-};
-
-static std::unordered_map<std::string, ManifestEntry> parse_manifest(const std::string& path) {
-    std::unordered_map<std::string, ManifestEntry> out;
-    std::ifstream f(path);
-    if (!f) return out;
-    std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    size_t pos = 0;
-    while (true) {
-        size_t q1 = s.find("\"model.language_model.", pos);
-        if (q1 == std::string::npos) break;
-        size_t q2 = s.find('"', q1 + 1);
-        std::string key = s.substr(q1 + 1, q2 - q1 - 1);
-        size_t b1 = s.find('{', q2);
-        size_t b2 = s.find('}', b1);
-        std::string obj = s.substr(b1, b2 - b1 + 1);
-        pos = b2 + 1;
-
-        ManifestEntry e;
-        auto get_num = [&](const std::string& k) -> size_t {
-            size_t p = obj.find("\"" + k + "\"");
-            if (p == std::string::npos) return 0;
-            size_t c = obj.find(':', p);
-            return static_cast<size_t>(std::stoull(obj.substr(c + 1)));
-        };
-        if (obj.find("\"q4\"") != std::string::npos) e.kind = "q4";
-        else e.kind = "f32";
-        size_t sp = obj.find("\"shape\"");
-        if (sp != std::string::npos) {
-            size_t lb = obj.find('[', sp);
-            size_t rb = obj.find(']', lb);
-            std::string arr = obj.substr(lb + 1, rb - lb - 1);
-            std::stringstream ss(arr);
-            std::string item;
-            while (std::getline(ss, item, ',')) {
-                if (!item.empty()) e.shape.push_back(std::stoll(item));
-            }
+bool Qwen35LM::load_q4_dir(const std::string& dir_path) {
+    // Roll back persistent allocations and leave the current model usable on failure.
+    auto cp = persistent_arena().save();
+    try {
+        Qwen35LM next;
+        next.config = config;
+        if (next.read_weights(dir_path)) {
+            *this = std::move(next);
+            return true;
         }
-        e.packed_offset = get_num("packed_offset");
-        e.packed_bytes = get_num("packed_bytes");
-        e.scales_offset = get_num("scales_offset");
-        e.scales_bytes = get_num("scales_bytes");
-        e.offset = get_num("offset");
-        e.bytes = get_num("bytes");
-        out[key] = std::move(e);
-    }
-    return out;
+    } catch (const std::exception&) {}
+    persistent_arena().restore(cp);
+    return false;
 }
 
-bool Qwen35LM::load_q4_dir(const std::string& dir_path) {
-    auto man = parse_manifest(dir_path + "/manifest.json");
-    if (man.empty()) return false;
-    std::ifstream bin(dir_path + "/weights.orvxq4", std::ios::binary);
-    if (!bin) return false;
-
-    auto load_q4 = [&](const std::string& key, Q4Weight& dst) -> bool {
-        auto it = man.find(key);
-        if (it == man.end() || it->second.kind != "q4") return false;
-        const auto& e = it->second;
-        dst.N = static_cast<int>(e.shape[0]);
-        dst.K = static_cast<int>(e.shape[1]);
-        dst.packed = persistent_arena().allocate(e.packed_bytes);
-        dst.scales = persistent_arena().allocate(e.scales_bytes);
-        bin.seekg(static_cast<std::streamoff>(e.packed_offset));
-        bin.read(static_cast<char*>(dst.packed.host_ptr), static_cast<std::streamsize>(e.packed_bytes));
-        bin.seekg(static_cast<std::streamoff>(e.scales_offset));
-        bin.read(static_cast<char*>(dst.scales.host_ptr), static_cast<std::streamsize>(e.scales_bytes));
-        return true;
+bool Qwen35LM::read_weights(const std::string& dir_path) {
+    auto man = json::read(dir_path + "/manifest.json");
+    std::ifstream bin(dir_path + "/weights.orvxq4", std::ios::binary | std::ios::ate);
+    if (!bin || bin.tellg() <= 0) return false;
+    size_t file_size = static_cast<size_t>(bin.tellg());
+    auto read = [&](const json::Value& entry, const std::string& prefix, size_t size, orvx_buffer_t& dst) {
+        auto offset = entry.at(prefix + "offset").integer<size_t>();
+        auto bytes = entry.at(prefix + "bytes").integer<size_t>();
+        if (size != bytes || offset > file_size || size > file_size - offset) return false;
+        if (!dst.host_ptr) dst = persistent_arena().allocate(bytes);
+        bin.seekg(static_cast<std::streamoff>(offset));
+        return static_cast<bool>(bin.read(static_cast<char*>(dst.host_ptr), bytes));
+    };
+    auto load_q4 = [&](const std::string& key, Q4Weight& dst, int n, int k) {
+        const auto& entry = man.at(key);
+        if (entry.at("kind").string() != "q4" || n <= 0 || k <= 0 || k % 64 ||
+            entry.at("shape").shape() != std::vector<int64_t>{n, k}) return false;
+        dst.N = n;
+        dst.K = k;
+        size_t count = static_cast<size_t>(n) * k;
+        return read(entry, "packed_", count / 2, dst.packed) &&
+               read(entry, "scales_", count / 32, dst.scales);
+    };
+    auto load_f32 = [&](const std::string& key, Tensor& dst, const std::vector<int64_t>& shape) {
+        const auto& entry = man.at(key);
+        if (entry.at("kind").string() != "f32" || entry.at("shape").shape() != shape) return false;
+        dst = Tensor::empty(shape, false, true);
+        auto buffer = dst.buffer();
+        return read(entry, "", buffer.size_bytes, buffer);
     };
 
-    auto load_f32 = [&](const std::string& key, Tensor& dst) -> bool {
-        auto it = man.find(key);
-        if (it == man.end() || it->second.kind != "f32") return false;
-        const auto& e = it->second;
-        dst = Tensor::empty(e.shape, false, true);
-        bin.seekg(static_cast<std::streamoff>(e.offset));
-        bin.read(reinterpret_cast<char*>(dst.data()), static_cast<std::streamsize>(e.bytes));
-        return true;
-    };
-
-    if (!load_q4("model.language_model.embed_tokens.weight", embed_tokens)) return false;
-    if (!load_f32("model.language_model.norm.weight", final_norm)) return false;
+    const int D = config.hidden_size, I = config.intermediate_size, HD = config.head_dim;
+    const int Q = config.num_attention_heads * HD, KV = config.num_key_value_heads * HD;
+    const int A = config.linear_num_value_heads, V = A * config.linear_value_head_dim;
+    const int QKV = 2 * config.linear_num_key_heads * config.linear_key_head_dim + V;
+    if (config.full_attention_interval <= 0 || config.num_hidden_layers <= 0 ||
+        static_cast<size_t>(config.num_hidden_layers) > man.fields.size()) return false;
+    if (!load_q4("model.language_model.embed_tokens.weight", embed_tokens, config.vocab_size, D)) return false;
+    if (!load_f32("model.language_model.norm.weight", final_norm, {D})) return false;
     adjust_norm_plus_one(final_norm);
 
     layers.clear();
@@ -781,39 +750,40 @@ bool Qwen35LM::load_q4_dir(const std::string& dir_path) {
         std::string p = "model.language_model.layers." + std::to_string(l) + ".";
         auto& ly = layers[static_cast<size_t>(l)];
         ly.is_full_attn = (((l + 1) % config.full_attention_interval) == 0);
-        if (!load_f32(p + "input_layernorm.weight", ly.input_norm)) return false;
-        if (!load_f32(p + "post_attention_layernorm.weight", ly.post_attn_norm)) return false;
+        if (!load_f32(p + "input_layernorm.weight", ly.input_norm, {D})) return false;
+        if (!load_f32(p + "post_attention_layernorm.weight", ly.post_attn_norm, {D})) return false;
         adjust_norm_plus_one(ly.input_norm);
         adjust_norm_plus_one(ly.post_attn_norm);
 
         if (ly.is_full_attn) {
-            if (!load_q4(p + "self_attn.q_proj.weight", ly.q_proj)) return false;
-            if (!load_q4(p + "self_attn.k_proj.weight", ly.k_proj)) return false;
-            if (!load_q4(p + "self_attn.v_proj.weight", ly.v_proj)) return false;
-            if (!load_q4(p + "self_attn.o_proj.weight", ly.o_proj)) return false;
-            if (!load_f32(p + "self_attn.q_norm.weight", ly.q_norm)) return false;
-            if (!load_f32(p + "self_attn.k_norm.weight", ly.k_norm)) return false;
+            if (!load_q4(p + "self_attn.q_proj.weight", ly.q_proj, 2 * Q, D)) return false;
+            if (!load_q4(p + "self_attn.k_proj.weight", ly.k_proj, KV, D)) return false;
+            if (!load_q4(p + "self_attn.v_proj.weight", ly.v_proj, KV, D)) return false;
+            if (!load_q4(p + "self_attn.o_proj.weight", ly.o_proj, D, Q)) return false;
+            if (!load_f32(p + "self_attn.q_norm.weight", ly.q_norm, {HD})) return false;
+            if (!load_f32(p + "self_attn.k_norm.weight", ly.k_norm, {HD})) return false;
             adjust_norm_plus_one(ly.q_norm);
             adjust_norm_plus_one(ly.k_norm);
         } else {
-            if (!load_q4(p + "linear_attn.in_proj_qkv.weight", ly.in_proj_qkv)) return false;
-            if (!load_q4(p + "linear_attn.in_proj_z.weight", ly.in_proj_z)) return false;
-            if (!load_q4(p + "linear_attn.in_proj_a.weight", ly.in_proj_a)) return false;
-            if (!load_q4(p + "linear_attn.in_proj_b.weight", ly.in_proj_b)) return false;
-            if (!load_q4(p + "linear_attn.out_proj.weight", ly.out_proj)) return false;
-            if (!load_f32(p + "linear_attn.conv1d.weight", ly.conv1d_w)) return false;
-            if (!load_f32(p + "linear_attn.A_log", ly.A_log)) return false;
-            if (!load_f32(p + "linear_attn.dt_bias", ly.dt_bias)) return false;
-            if (!load_f32(p + "linear_attn.norm.weight", ly.lin_norm)) return false;
+            if (!load_q4(p + "linear_attn.in_proj_qkv.weight", ly.in_proj_qkv, QKV, D)) return false;
+            if (!load_q4(p + "linear_attn.in_proj_z.weight", ly.in_proj_z, V, D)) return false;
+            if (!load_q4(p + "linear_attn.in_proj_a.weight", ly.in_proj_a, A, D)) return false;
+            if (!load_q4(p + "linear_attn.in_proj_b.weight", ly.in_proj_b, A, D)) return false;
+            if (!load_q4(p + "linear_attn.out_proj.weight", ly.out_proj, D, V)) return false;
+            if (!load_f32(p + "linear_attn.conv1d.weight", ly.conv1d_w, {QKV, 1, config.linear_conv_kernel})) return false;
+            if (!load_f32(p + "linear_attn.A_log", ly.A_log, {A})) return false;
+            if (!load_f32(p + "linear_attn.dt_bias", ly.dt_bias, {A})) return false;
+            if (!load_f32(p + "linear_attn.norm.weight", ly.lin_norm, {config.linear_value_head_dim})) return false;
         }
-        if (!load_q4(p + "mlp.gate_proj.weight", ly.gate_proj)) return false;
-        if (!load_q4(p + "mlp.up_proj.weight", ly.up_proj)) return false;
-        if (!load_q4(p + "mlp.down_proj.weight", ly.down_proj)) return false;
+        if (!load_q4(p + "mlp.gate_proj.weight", ly.gate_proj, I, D)) return false;
+        if (!load_q4(p + "mlp.up_proj.weight", ly.up_proj, I, D)) return false;
+        if (!load_q4(p + "mlp.down_proj.weight", ly.down_proj, D, I)) return false;
     }
     return true;
 }
 
 void Qwen35LM::inject_lora(int rank, float alpha, uint64_t seed) {
+    if (rank <= 0 || !std::isfinite(alpha)) throw std::invalid_argument("Invalid LoRA rank or alpha");
     float sc = alpha / static_cast<float>(rank);
     auto make_ad = [&](int in_d, int out_d, uint64_t s) {
         hf::LoRAAdapter ad;
@@ -846,38 +816,32 @@ std::vector<Tensor> Qwen35LM::lora_parameters() {
     return ps;
 }
 
-bool Qwen35LM::save_lora(const std::string& path) const {
+static std::unordered_map<std::string, Tensor> adapter_weights(const Qwen35LM& lm) {
     std::unordered_map<std::string, Tensor> out;
-    for (size_t l = 0; l < layers.size(); ++l) {
+    for (size_t l = 0; l < lm.layers.size(); ++l) {
         std::string p = "layers." + std::to_string(l) + ".";
-        const auto& ly = layers[l];
+        const auto& ly = lm.layers[l];
         if (ly.lora_attn_in.active) { out[p + "attn_in.A"] = ly.lora_attn_in.A; out[p + "attn_in.B"] = ly.lora_attn_in.B; }
         if (ly.lora_attn_out.active) { out[p + "attn_out.A"] = ly.lora_attn_out.A; out[p + "attn_out.B"] = ly.lora_attn_out.B; }
         if (ly.lora_mlp_down.active) { out[p + "mlp_down.A"] = ly.lora_mlp_down.A; out[p + "mlp_down.B"] = ly.lora_mlp_down.B; }
     }
-    return io::save_safetensors(path, out);
+    return out;
+}
+
+bool Qwen35LM::save_lora(const std::string& path) const {
+    auto weights = adapter_weights(*this);
+    return !weights.empty() && io::save_safetensors(path, weights);
 }
 
 bool Qwen35LM::load_lora(const std::string& path) {
-    io::SafetensorsFile sf;
-    if (!sf.open(path)) return false;
-    for (size_t l = 0; l < layers.size(); ++l) {
-        std::string p = "layers." + std::to_string(l) + ".";
-        auto& ly = layers[l];
-        auto cp = [&](const std::string& k, Tensor& dst) {
-            if (!sf.tensors.count(k)) return;
-            Tensor src = sf.load_tensor(k, false, false);
-            if (src.numel() == dst.numel()) std::memcpy(dst.data(), src.data(), dst.numel() * sizeof(float));
-        };
-        if (ly.lora_attn_in.active) { cp(p + "attn_in.A", ly.lora_attn_in.A); cp(p + "attn_in.B", ly.lora_attn_in.B); }
-        if (ly.lora_attn_out.active) { cp(p + "attn_out.A", ly.lora_attn_out.A); cp(p + "attn_out.B", ly.lora_attn_out.B); }
-        if (ly.lora_mlp_down.active) { cp(p + "mlp_down.A", ly.lora_mlp_down.A); cp(p + "mlp_down.B", ly.lora_mlp_down.B); }
-    }
-    return true;
+    return io::load_weights(path, adapter_weights(*this));
 }
 
 Tensor Qwen35LM::forward_logits(const std::vector<int32_t>& token_ids) {
     const int S = static_cast<int>(token_ids.size());
+    if (!embed_tokens.valid() || token_ids.empty() ||
+        std::any_of(token_ids.begin(), token_ids.end(), [&](auto id) { return id < 0 || id >= config.vocab_size; }))
+        throw std::invalid_argument("Invalid token sequence or unloaded Qwen model");
     Tensor h = q4_embed_lookup(embed_tokens, token_ids);
 
     for (auto& ly : layers) {
@@ -902,7 +866,7 @@ Tensor Qwen35LM::forward_logits(const std::vector<int32_t>& token_ids) {
             if (req_q) {
                 auto qg_i = qg.impl(), qr_i = q_raw.impl(), gt_i = gate.impl();
                 qr_i->parents = {qg_i};
-                qr_i->backward_fn = [qg_i, qr_i, S, H, HD, QDM]() {
+                qr_i->backward_fn = [qg_i, qr_i = qr_i.get(), S, H, HD, QDM]() {
                     qg_i->ensure_grad();
                     for (int t = 0; t < S; ++t)
                         for (int hi = 0; hi < H; ++hi) {
@@ -912,7 +876,7 @@ Tensor Qwen35LM::forward_logits(const std::vector<int32_t>& token_ids) {
                         }
                 };
                 gt_i->parents = {qg_i};
-                gt_i->backward_fn = [qg_i, gt_i, S, H, HD, QDM]() {
+                gt_i->backward_fn = [qg_i, gt_i = gt_i.get(), S, H, HD, QDM]() {
                     qg_i->ensure_grad();
                     for (int t = 0; t < S; ++t)
                         for (int hi = 0; hi < H; ++hi) {
@@ -946,7 +910,7 @@ Tensor Qwen35LM::forward_logits(const std::vector<int32_t>& token_ids) {
             if (req_g) {
                 auto a_i = ao.impl(), g_i = gate.impl(), o_i = gated.impl();
                 o_i->parents = {a_i, g_i};
-                o_i->backward_fn = [a_i, g_i, o_i]() {
+                o_i->backward_fn = [a_i, g_i, o_i = o_i.get()]() {
                     if (a_i->requires_grad) a_i->ensure_grad();
                     if (g_i->requires_grad) g_i->ensure_grad();
                     bool gpu = metal::in_graph() || (RooflineRouter::choose_backend(0, 0, false) == ORVX_BACKEND_METAL);
@@ -996,7 +960,8 @@ Tensor Qwen35LM::forward_logits(const std::vector<int32_t>& token_ids) {
 }
 
 float Qwen35LM::eval_ce_loss(const std::vector<int32_t>& token_ids, int mask_prefix) {
-    if (token_ids.size() < 2) return 0.0f;
+    if (token_ids.size() < 2 || mask_prefix < 0 || static_cast<size_t>(mask_prefix) >= token_ids.size())
+        throw std::invalid_argument("Validation sample has no target tokens");
     NoGradGuard ng;
     auto cp = scratch_arena().save();
     std::vector<int32_t> inp(token_ids.begin(), token_ids.end() - 1);
@@ -1004,7 +969,7 @@ float Qwen35LM::eval_ce_loss(const std::vector<int32_t>& token_ids, int mask_pre
     Tensor logits = forward_logits(inp);
     const int S = static_cast<int>(inp.size());
     const int V = config.vocab_size;
-    int start = std::max(0, std::min(S - 1, mask_prefix));
+    int start = std::max(0, mask_prefix - 1);
     double tot = 0.0;
     int cnt = 0;
     for (int r = start; r < S; ++r) {
@@ -1013,7 +978,8 @@ float Qwen35LM::eval_ce_loss(const std::vector<int32_t>& token_ids, int mask_pre
         for (int v = 1; v < V; ++v) if (row[v] > mx) mx = row[v];
         double s = 0.0;
         for (int v = 0; v < V; ++v) s += std::exp(static_cast<double>(row[v] - mx));
-        int t = std::max(0, std::min(V - 1, tgt[static_cast<size_t>(r)]));
+        int t = tgt[static_cast<size_t>(r)];
+        if (t < 0 || t >= V) throw std::invalid_argument("Target out of vocabulary");
         tot += (static_cast<double>(mx) + std::log(s)) - static_cast<double>(row[t]);
         ++cnt;
     }

@@ -4,5 +4,9 @@ include README.md
 include setup.py
 include pyproject.toml
 recursive-include include *.h *.hpp
-recursive-include src *.cpp *.mm
+recursive-include src *.cpp *.mm *.hpp
 recursive-include python *.py
+recursive-include tests *.c *.cpp *.hpp *.py
+recursive-include benchmarks *.cpp *.txt *.jsonl
+recursive-exclude python *.dylib *.so
+include scripts/prepare_qwen35.py

@@ -6,5 +6,5 @@ echo "Updating Orvex in ${ROOT_DIR}..."
 git -C "${ROOT_DIR}" pull --ff-only origin main
 cmake -S "${ROOT_DIR}" -B "${ROOT_DIR}/build" -DCMAKE_BUILD_TYPE=Release
 cmake --build "${ROOT_DIR}/build" -j
-"${ROOT_DIR}/build/orvex-audit"
+ctest --test-dir "${ROOT_DIR}/build" --output-on-failure --no-tests=error
 echo "Orvex updated and verified."
