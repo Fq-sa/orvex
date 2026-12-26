@@ -15,7 +15,7 @@ ctest --test-dir build --output-on-failure --no-tests=error
 ./build/orvex-speed
 ```
 
-For a CPU build on macOS, add `-DORVEX_METAL=OFF` and use a separate build directory. On Linux the CPU backend can load a BLAS library dynamically and has a tiled fallback. The [CI template](scripts/ci_workflow.yml) defines macOS and Ubuntu jobs. Install it under `.github/workflows/ci.yml` to enable GitHub Actions. The local measurements below cover one Mac.
+For a CPU build on macOS, add `-DORVEX_METAL=OFF` and use a separate build directory. On Linux the CPU backend can load a BLAS library dynamically and has a tiled fallback. The [CI workflow](.github/workflows/ci.yml) defines macOS and Ubuntu jobs. The local measurements below cover one Mac.
 
 ## Python and C
 
