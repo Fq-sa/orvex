@@ -2,6 +2,10 @@
 
 Orvex is a C++20 tensor and autograd runtime with a C interface, a NumPy-based Python package and two experimental language model training tools. The examples below target this source checkout. The [published Python package](https://pypi.org/project/orvex-ai/) has its own release history.
 
+## Orvex 0.1.9 GPU tests
+
+The [Arabic test report](https://github.com/Fq-sa/orvex/releases/download/v0.1.9/Orvex_GPU_Comparison_AR.pdf) covers sustained throughput, memory and 30 paired workloads on an Apple M4 with PyTorch 2.13.0 MPS. The [measurement archive](https://github.com/Fq-sa/orvex/releases/download/v0.1.9/Orvex_GPU_Comparison_Evidence.zip) includes raw observations and source. See the [GPU test instructions](https://github.com/Fq-sa/orvex/blob/v0.1.9/benchmarks/GPU_AUDIT.md) for reproduction and measurement limits.
+
 ## Build and test
 
 Use a C and C++20 compiler, CMake 3.20 or newer and a POSIX environment. The macOS build uses Accelerate and enables Metal by default. Install Python 3.9+ and NumPy before configuring to register the Python tests.

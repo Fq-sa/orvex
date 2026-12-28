@@ -14,6 +14,147 @@ namespace metal {
 
 namespace {
 
+// Optional 64-wide attention. Each 32-lane SIMD group handles eight rows.
+// Keep this library separate so devices without matrix support retain the
+// generic path. Each row spans lanes connected by XOR 1 and XOR 8.
+static const char* kTileSource = R"(
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+typedef simdgroup_float8x8 Tile;
+struct AttnParams {uint seq_len,num_heads,head_dim; float scale;};
+kernel void tile_layout(device float* result[[buffer(0)]],uint lane[[thread_index_in_threadgroup]]){
+    Tile t;
+    uint row=(lane>>1 & 3)+(lane>>4)*4, col=(lane&1)*2+(lane&8)/2;
+    t.thread_elements()[0]=float(8*row+col);
+    t.thread_elements()[1]=float(8*row+col+1);
+    simdgroup_store(t,result,8);
+}
+inline Tile zeros(){return make_filled_simdgroup_matrix<float,8,8>(0);}
+inline float row_sum(float x){
+    x+=simd_shuffle_xor(x,1);
+    return x+simd_shuffle_xor(x,8);
+}
+inline float row_max(float x){
+    x=max(x,simd_shuffle_xor(x,1));
+    return max(x,simd_shuffle_xor(x,8));
+}
+template<bool grad>
+inline void row_tile(device const float* Q,device const float* K,device const float* V,
+                     device const float* dO,device float* out,device float4* stats,
+                     constant AttnParams& p,uint2 g,uint lane){
+    uint stride=p.num_heads*64, base=g.x*8*stride+g.y*64;
+    uint row=(lane>>1 & 3)+(lane>>4)*4, col=(lane&1)*2+(lane&8)/2;
+    Tile q[8],dy[8],acc[8],aux[8];
+    for(uint t=0;t<8;t++){
+        simdgroup_load(q[t],Q+base+8*t,stride);
+        if(grad)simdgroup_load(dy[t],dO+base+8*t,stride);
+        acc[t]=zeros();
+        if(grad)aux[t]=zeros();
+    }
+    float mx=-INFINITY,den=0,mean=0;
+    for(uint j=0;j<=g.x;j++){
+        uint start=j*8*stride+g.y*64;
+        Tile score=zeros(),dp=zeros(),tval;
+        for(uint t=0;t<8;t++){
+            simdgroup_load(tval,K+start+8*t,stride,ulong2(0),true);
+            simdgroup_multiply_accumulate(score,q[t],tval,score);
+            if(grad){
+                simdgroup_load(tval,V+start+8*t,stride,ulong2(0),true);
+                simdgroup_multiply_accumulate(dp,dy[t],tval,dp);
+            }
+        }
+        float2 s=float2(score.thread_elements()[0],score.thread_elements()[1])*p.scale;
+        if(j==g.x){
+            if(col>row)s.x=-INFINITY;
+            if(col+1>row)s.y=-INFINITY;
+        }
+        float top=max(mx,row_max(max(s.x,s.y)));
+        float alpha=exp(mx-top);
+        float2 wt=exp(s-top);
+        den=fma(den,alpha,row_sum(wt.x+wt.y));
+        mx=top;
+        score.thread_elements()[0]=wt.x;score.thread_elements()[1]=wt.y;
+        if(grad){
+            dp.thread_elements()[0]*=wt.x;dp.thread_elements()[1]*=wt.y;
+            mean=fma(mean,alpha,row_sum(dp.thread_elements()[0]+dp.thread_elements()[1]));
+        }
+        for(uint t=0;t<8;t++){
+            if(grad)simdgroup_load(tval,K+start+8*t,stride);
+            else simdgroup_load(tval,V+start+8*t,stride);
+            for(uint u=0;u<2;u++){
+                acc[t].thread_elements()[u]*=alpha;
+                if(grad)aux[t].thread_elements()[u]*=alpha;
+            }
+            simdgroup_multiply_accumulate(acc[t],score,tval,acc[t]);
+            if(grad)simdgroup_multiply_accumulate(aux[t],dp,tval,aux[t]);
+        }
+    }
+    float inv=1.0f/den;
+    if(grad && col==0)stats[(g.x*8+row)*p.num_heads+g.y]=float4(mx,inv,mean*inv,0);
+    for(uint t=0;t<8;t++){
+        for(uint u=0;u<2;u++){
+            uint i=base+row*stride+t*8+col+u;
+            float val=acc[t].thread_elements()[u]*inv;
+            if(grad)out[i]+=(aux[t].thread_elements()[u]-mean*val)*inv*p.scale;
+            else out[i]=val;
+        }
+    }
+}
+kernel void tile_forward(device const float* q[[buffer(0)]], device const float* k[[buffer(1)]],
+ device const float* v[[buffer(2)]],device float* o[[buffer(3)]],constant AttnParams& p[[buffer(4)]],
+ uint2 g[[threadgroup_position_in_grid]],uint lane[[thread_index_in_threadgroup]]){
+    row_tile<false>(q,k,v,nullptr,o,nullptr,p,g,lane);
+}
+kernel void tile_query(device const float* q[[buffer(0)]], device const float* k[[buffer(1)]],
+ device const float* v[[buffer(2)]],device const float* dy[[buffer(3)]],device float* dq[[buffer(4)]],
+ constant AttnParams& p[[buffer(5)]],device float4* stats[[buffer(6)]],
+ uint2 g[[threadgroup_position_in_grid]],uint lane[[thread_index_in_threadgroup]]){
+    row_tile<true>(q,k,v,dy,dq,stats,p,g,lane);
+}
+kernel void tile_kv(device const float* Q[[buffer(0)]], device const float* K[[buffer(1)]],
+ device const float* V[[buffer(2)]],device const float* dO[[buffer(3)]],device float* dK[[buffer(4)]],
+ device float* dV[[buffer(5)]],constant AttnParams& p[[buffer(6)]],device const float4* stats[[buffer(7)]],
+ uint2 g[[threadgroup_position_in_grid]],uint lane[[thread_index_in_threadgroup]]){
+    uint stride=p.num_heads*64, base=g.x*8*stride+g.y*64;
+    uint row=(lane>>1 & 3)+(lane>>4)*4, col=(lane&1)*2+(lane&8)/2;
+    Tile k[8],v[8],dk[8],dv[8];
+    for(uint t=0;t<8;t++){
+        simdgroup_load(k[t],K+base+8*t,stride);
+        simdgroup_load(v[t],V+base+8*t,stride);
+        dk[t]=zeros();dv[t]=zeros();
+    }
+    // Work in transposed score space to give each key row a single writer.
+    for(uint i=g.x;i<p.seq_len/8;i++){
+        uint start=i*8*stride+g.y*64;
+        Tile score=zeros(),dp=zeros(),tmp;
+        for(uint t=0;t<8;t++){
+            simdgroup_load(tmp,Q+start+t*8,stride,ulong2(0),true);
+            simdgroup_multiply_accumulate(score,k[t],tmp,score);
+            simdgroup_load(tmp,dO+start+t*8,stride,ulong2(0),true);
+            simdgroup_multiply_accumulate(dp,v[t],tmp,dp);
+        }
+        for(uint u=0;u<2;u++){
+            float4 st=stats[(i*8+col+u)*p.num_heads+g.y];
+            float prob=(i==g.x && col+u<row)?0:exp(score.thread_elements()[u]*p.scale-st.x)*st.y;
+            score.thread_elements()[u]=prob;
+            dp.thread_elements()[u]=(dp.thread_elements()[u]-st.z)*prob*p.scale;
+        }
+        for(uint t=0;t<8;t++){
+            simdgroup_load(tmp,Q+start+t*8,stride);
+            simdgroup_multiply_accumulate(dk[t],dp,tmp,dk[t]);
+            simdgroup_load(tmp,dO+start+t*8,stride);
+            simdgroup_multiply_accumulate(dv[t],score,tmp,dv[t]);
+        }
+    }
+    for(uint t=0;t<8;t++)for(uint u=0;u<2;u++){
+        uint idx=base+row*stride+t*8+col+u;
+        dK[idx]+=dk[t].thread_elements()[u];
+        dV[idx]+=dv[t].thread_elements()[u];
+    }
+}
+)";
+
 static const char* kBuiltinMetalSource = R"(
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
@@ -169,6 +310,93 @@ struct AttnParams {
     float scale;
 };
 
+// A SIMD group owns one head row. The forward and dQ sweeps use the same
+// running maximum. For dQ, keep E[K], E[dP] and E[K*dP] instead of scores.
+template<uint W, bool grad>
+inline void attention_row(device const float* Q, device const float* K, device const float* V,
+                          device const float* dO, device float* out, device float4* stats,
+                          constant AttnParams& p, uint2 pos, uint lane) {
+    uint width = p.num_heads * p.head_dim;
+    uint base = pos.x * width + pos.y * p.head_dim;
+    float q[W], dy[W], acc[W], weighted[W];
+    for (uint a=0; a<W; ++a) {
+        uint d = lane + 32*a;
+        q[a] = d < p.head_dim ? Q[base+d] : 0;
+        dy[a] = grad && d < p.head_dim ? dO[base+d] : 0;
+        acc[a] = weighted[a] = 0;
+    }
+    float mx = -INFINITY, denom = 0, mean = 0;
+    for (uint j=0; j<=pos.x; ++j) {
+        uint start = j*width + pos.y*p.head_dim;
+        float k[W], v[W], score=0, dp=0;
+        for (uint a=0; a<W; ++a) {
+            uint d = lane + 32*a;
+            k[a] = d < p.head_dim ? K[start+d] : 0;
+            v[a] = d < p.head_dim ? V[start+d] : 0;
+            score = fma(q[a],k[a],score);
+            if (grad) dp = fma(dy[a],v[a],dp);
+        }
+        score = simd_sum(score)*p.scale;
+        if (grad) dp = simd_sum(dp);
+        float top=max(mx,score), alpha=exp(mx-top), beta=exp(score-top);
+        denom = fma(denom,alpha,beta);
+        mx = top;
+        if (grad) mean = fma(mean,alpha,beta*dp);
+        for (uint a=0; a<W; ++a) {
+            acc[a] = fma(acc[a],alpha,beta*(grad ? k[a] : v[a]));
+            if (grad) weighted[a] = fma(weighted[a],alpha,beta*dp*k[a]);
+        }
+    }
+    float inv = 1.0f/denom;
+    if (grad && lane==0) stats[pos.x*p.num_heads+pos.y] = float4(mx,inv,mean*inv,0);
+    for (uint a=0; a<W; ++a) {
+        uint d=lane+32*a;
+        if (d>=p.head_dim) break;
+        if (grad) out[base+d] += (weighted[a]-mean*inv*acc[a])*inv*p.scale;
+        else out[base+d] = acc[a]*inv;
+    }
+}
+
+template<uint W>
+inline void attention_kv(device const float* Q, device const float* K, device const float* V,
+                         device const float* dO, device float* dK, device float* dV,
+                         device const float4* stats, constant AttnParams& p, uint2 pos, uint lane) {
+    uint width = p.num_heads*p.head_dim;
+    uint base = pos.x*width + pos.y*p.head_dim;
+    float k[W], v[W], dk[W], dv[W];
+    for (uint a=0; a<W; ++a) {
+        uint d = lane+32*a;
+        k[a] = d < p.head_dim ? K[base+d] : 0;
+        v[a] = d < p.head_dim ? V[base+d] : 0;
+        dk[a] = dv[a] = 0;
+    }
+    // Reuse each row's normalization and softmax derivative in O(S^2).
+    for (uint i=pos.x; i<p.seq_len; ++i) {
+        uint start=i*width + pos.y*p.head_dim;
+        float4 st = stats[i*p.num_heads+pos.y];
+        float q[W],dy[W],score=0,dp=0;
+        for (uint a=0; a<W; ++a) {
+            uint d=lane+32*a;
+            q[a]=d<p.head_dim?Q[start+d]:0;
+            dy[a]=d<p.head_dim?dO[start+d]:0;
+            score=fma(k[a],q[a],score);
+            dp=fma(v[a],dy[a],dp);
+        }
+        float prob=exp(simd_sum(score)*p.scale-st.x)*st.y;
+        float ds=prob*(simd_sum(dp)-st.z)*p.scale;
+        for (uint a=0; a<W; ++a) {
+            dk[a]=fma(ds,q[a],dk[a]);
+            dv[a]=fma(prob,dy[a],dv[a]);
+        }
+    }
+    for (uint a=0; a<W; ++a) {
+        uint d=lane+32*a;
+        if (d>=p.head_dim) break;
+        dK[base+d]+=dk[a];
+        dV[base+d]+=dv[a];
+    }
+}
+
 kernel void orvex_causal_flash_attn_f32(
     device const float* Q [[buffer(0)]],
     device const float* K [[buffer(1)]],
@@ -178,49 +406,10 @@ kernel void orvex_causal_flash_attn_f32(
     uint2 tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
-    uint h = tgid.y;
-    uint i = tgid.x;
-    if (h >= p.num_heads || i >= p.seq_len) return;
-
-    uint d_model = p.num_heads * p.head_dim;
-    device const float* qi = Q + i * d_model + h * p.head_dim;
-    device float* oi = O + i * d_model + h * p.head_dim;
-
-    float q_val = (tid < p.head_dim) ? qi[tid] : 0.0f;
-    float m_i = -1e30f;
-    float l_i = 0.0f;
-    float acc = 0.0f;
-    threadgroup float sh[32];
-    threadgroup float sh_res;
-    uint nsimds = (p.head_dim + 31) >> 5;
-
-    for (uint j = 0; j <= i; ++j) {
-        device const float* kj = K + j * d_model + h * p.head_dim;
-        device const float* vj = V + j * d_model + h * p.head_dim;
-
-        float prod = (tid < p.head_dim) ? (q_val * kj[tid]) : 0.0f;
-        float dot = simd_sum(prod);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if ((tid & 31) == 0) sh[tid >> 5] = dot;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float score = (tid < nsimds) ? sh[tid] : 0.0f;
-        score = simd_sum(score);
-        if (tid == 0) sh_res = score * p.scale;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float s_ij = sh_res;
-
-        float m_new = max(m_i, s_ij);
-        float alpha = exp(m_i - m_new);
-        float beta = exp(s_ij - m_new);
-        l_i = l_i * alpha + beta;
-        float v_val = (tid < p.head_dim) ? vj[tid] : 0.0f;
-        acc = acc * alpha + beta * v_val;
-        m_i = m_new;
-    }
-
-    if (tid < p.head_dim) {
-        oi[tid] = acc / l_i;
-    }
+    if (p.head_dim <= 64) attention_row<2, false>(Q,K,V,nullptr,O,nullptr,p,tgid,tid);
+    else if (p.head_dim <= 128) attention_row<4, false>(Q,K,V,nullptr,O,nullptr,p,tgid,tid);
+    else if (p.head_dim <= 256) attention_row<8, false>(Q,K,V,nullptr,O,nullptr,p,tgid,tid);
+    else attention_row<32, false>(Q,K,V,nullptr,O,nullptr,p,tgid,tid);
 }
 
 kernel void orvex_causal_flash_attn_bwd_dq_f32(
@@ -230,88 +419,14 @@ kernel void orvex_causal_flash_attn_bwd_dq_f32(
     device const float* dO [[buffer(3)]],
     device float* dQ [[buffer(4)]],
     constant AttnParams& p [[buffer(5)]],
+    device float4* stats [[buffer(6)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
-    uint h = tgid.y;
-    uint i = tgid.x;
-    if (h >= p.num_heads || i >= p.seq_len) return;
-
-    uint d_model = p.num_heads * p.head_dim;
-    device const float* qi = Q + i * d_model + h * p.head_dim;
-    device const float* doi = dO + i * d_model + h * p.head_dim;
-    device float* dqi = dQ + i * d_model + h * p.head_dim;
-
-    float q_val = (tid < p.head_dim) ? qi[tid] : 0.0f;
-    float do_val = (tid < p.head_dim) ? doi[tid] : 0.0f;
-
-    float m_i = -1e30f;
-    float l_i = 0.0f;
-    float o_val = 0.0f;
-    threadgroup float sh[32];
-    threadgroup float sh_res;
-    uint nsimds = (p.head_dim + 31) >> 5;
-
-    for (uint j = 0; j <= i; ++j) {
-        device const float* kj = K + j * d_model + h * p.head_dim;
-        device const float* vj = V + j * d_model + h * p.head_dim;
-        float dot = simd_sum((tid < p.head_dim) ? (q_val * kj[tid]) : 0.0f);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if ((tid & 31) == 0) sh[tid >> 5] = dot;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float sc = simd_sum((tid < nsimds) ? sh[tid] : 0.0f);
-        if (tid == 0) sh_res = sc * p.scale;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float s_ij = sh_res;
-
-        float m_new = max(m_i, s_ij);
-        float alpha = exp(m_i - m_new);
-        float beta = exp(s_ij - m_new);
-        l_i = l_i * alpha + beta;
-        o_val = o_val * alpha + beta * ((tid < p.head_dim) ? vj[tid] : 0.0f);
-        m_i = m_new;
-    }
-    o_val /= l_i;
-
-    float D_part = simd_sum((tid < p.head_dim) ? (do_val * o_val) : 0.0f);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if ((tid & 31) == 0) sh[tid >> 5] = D_part;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float D_tot = simd_sum((tid < nsimds) ? sh[tid] : 0.0f);
-    if (tid == 0) sh_res = D_tot;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float D_i = sh_res;
-
-    float dq_acc = 0.0f;
-    for (uint j = 0; j <= i; ++j) {
-        device const float* kj = K + j * d_model + h * p.head_dim;
-        device const float* vj = V + j * d_model + h * p.head_dim;
-        float k_val = (tid < p.head_dim) ? kj[tid] : 0.0f;
-        float v_val = (tid < p.head_dim) ? vj[tid] : 0.0f;
-
-        float dot_qk = simd_sum(q_val * k_val);
-        float dot_dov = simd_sum(do_val * v_val);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if ((tid & 31) == 0) sh[tid >> 5] = dot_qk;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float s_tot = simd_sum((tid < nsimds) ? sh[tid] : 0.0f);
-        if (tid == 0) sh_res = s_tot * p.scale;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float p_ij = exp(sh_res - m_i) / l_i;
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if ((tid & 31) == 0) sh[tid >> 5] = dot_dov;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float dp_tot = simd_sum((tid < nsimds) ? sh[tid] : 0.0f);
-        if (tid == 0) sh_res = dp_tot;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float ds_ij = p_ij * (sh_res - D_i) * p.scale;
-
-        dq_acc = fma(ds_ij, k_val, dq_acc);
-    }
-    if (tid < p.head_dim) {
-        dqi[tid] += dq_acc;
-    }
+    if (p.head_dim <= 64) attention_row<2, true>(Q,K,V,dO,dQ,stats,p,tgid,tid);
+    else if (p.head_dim <= 128) attention_row<4, true>(Q,K,V,dO,dQ,stats,p,tgid,tid);
+    else if (p.head_dim <= 256) attention_row<8, true>(Q,K,V,dO,dQ,stats,p,tgid,tid);
+    else attention_row<32, true>(Q,K,V,dO,dQ,stats,p,tgid,tid);
 }
 
 kernel void orvex_causal_flash_attn_bwd_dkv_f32(
@@ -322,87 +437,14 @@ kernel void orvex_causal_flash_attn_bwd_dkv_f32(
     device float* dK [[buffer(4)]],
     device float* dV [[buffer(5)]],
     constant AttnParams& p [[buffer(6)]],
+    device const float4* stats [[buffer(7)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
-    uint h = tgid.y;
-    uint j = tgid.x;
-    if (h >= p.num_heads || j >= p.seq_len) return;
-
-    uint d_model = p.num_heads * p.head_dim;
-    device const float* kj = K + j * d_model + h * p.head_dim;
-    device const float* vj = V + j * d_model + h * p.head_dim;
-    device float* dkj = dK + j * d_model + h * p.head_dim;
-    device float* dvj = dV + j * d_model + h * p.head_dim;
-
-    float k_val = (tid < p.head_dim) ? kj[tid] : 0.0f;
-    float v_val = (tid < p.head_dim) ? vj[tid] : 0.0f;
-    float dk_acc = 0.0f;
-    float dv_acc = 0.0f;
-    threadgroup float sh[32];
-    threadgroup float sh_res;
-    uint nsimds = (p.head_dim + 31) >> 5;
-
-    for (uint i = j; i < p.seq_len; ++i) {
-        device const float* qi = Q + i * d_model + h * p.head_dim;
-        device const float* doi = dO + i * d_model + h * p.head_dim;
-        float q_val = (tid < p.head_dim) ? qi[tid] : 0.0f;
-        float do_val = (tid < p.head_dim) ? doi[tid] : 0.0f;
-
-        float m_i = -1e30f;
-        float l_i = 0.0f;
-        float o_val = 0.0f;
-        float s_ij_target = 0.0f;
-        for (uint t = 0; t <= i; ++t) {
-            device const float* kt = K + t * d_model + h * p.head_dim;
-            device const float* vt = V + t * d_model + h * p.head_dim;
-            float dot = simd_sum((tid < p.head_dim) ? (q_val * kt[tid]) : 0.0f);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if ((tid & 31) == 0) sh[tid >> 5] = dot;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            float sc = simd_sum((tid < nsimds) ? sh[tid] : 0.0f);
-            if (tid == 0) sh_res = sc * p.scale;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            float s_it = sh_res;
-            if (t == j) s_ij_target = s_it;
-
-            float m_new = max(m_i, s_it);
-            float alpha = exp(m_i - m_new);
-            float beta = exp(s_it - m_new);
-            l_i = l_i * alpha + beta;
-            o_val = o_val * alpha + beta * ((tid < p.head_dim) ? vt[tid] : 0.0f);
-            m_i = m_new;
-        }
-        o_val /= l_i;
-
-        float p_ij = exp(s_ij_target - m_i) / l_i;
-
-        float D_part = simd_sum((tid < p.head_dim) ? (do_val * o_val) : 0.0f);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if ((tid & 31) == 0) sh[tid >> 5] = D_part;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float D_tot = simd_sum((tid < nsimds) ? sh[tid] : 0.0f);
-        if (tid == 0) sh_res = D_tot;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float D_i = sh_res;
-
-        float dp_part = simd_sum(do_val * v_val);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if ((tid & 31) == 0) sh[tid >> 5] = dp_part;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float dp_tot = simd_sum((tid < nsimds) ? sh[tid] : 0.0f);
-        if (tid == 0) sh_res = dp_tot;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        float ds_ij = p_ij * (sh_res - D_i) * p.scale;
-        dk_acc = fma(ds_ij, q_val, dk_acc);
-        dv_acc = fma(p_ij, do_val, dv_acc);
-    }
-
-    if (tid < p.head_dim) {
-        dkj[tid] += dk_acc;
-        dvj[tid] += dv_acc;
-    }
+    if (p.head_dim <= 64) attention_kv<2>(Q,K,V,dO,dK,dV,stats,p,tgid,tid);
+    else if (p.head_dim <= 128) attention_kv<4>(Q,K,V,dO,dK,dV,stats,p,tgid,tid);
+    else if (p.head_dim <= 256) attention_kv<8>(Q,K,V,dO,dK,dV,stats,p,tgid,tid);
+    else attention_kv<32>(Q,K,V,dO,dK,dV,stats,p,tgid,tid);
 }
 
 struct CeParams {
@@ -759,6 +801,8 @@ kernel void orvex_layer_norm_f32(
     if (tid == 0) sh[0] = tot / float(p.cols);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float mean = sh[0];
+    // All SIMD groups must read the mean before group zero reuses sh[0].
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float vs = 0.0f;
     for (uint c = tid; c < p.cols; c += tg_size) {
@@ -912,8 +956,11 @@ kernel void orvex_gelu_bwd_f32(
     if (gid >= N) return;
     float v = x[gid];
     float inner = 0.7978845608f * (v + 0.044715f * v * v * v);
-    float t = tanh(inner);
-    float sech2 = 1.0f - t * t;
+    // Avoid cancellation in 1-tanh(x)^2 near saturation.
+    float e = exp(-2.0f * abs(inner));
+    float inv = 1.0f / (1.0f + e);
+    float t = copysign((1.0f - e) * inv, inner);
+    float sech2 = 4.0f * e * inv * inv;
     float d_inner = 0.7978845608f * (1.0f + 3.0f * 0.044715f * v * v);
     float dg = 0.5f * (1.0f + t) + 0.5f * v * sech2 * d_inner;
     dx[gid] += dy[gid] * dg;
@@ -1768,6 +1815,8 @@ struct MetalState {
     id<MTLComputePipelineState> pso_rms_bwd_dw = nil;
     id<MTLComputePipelineState> pso_swiglu = nil;
     id<MTLComputePipelineState> pso_swiglu_bwd = nil;
+    id<MTLComputePipelineState> tile_fwd = nil, tile_dq = nil, tile_kv = nil;
+    bool tiled = false;
     id<MTLComputePipelineState> pso_attn_fwd = nil;
     id<MTLComputePipelineState> pso_attn_bwd_dq = nil;
     id<MTLComputePipelineState> pso_attn_bwd_dkv = nil;
@@ -1848,6 +1897,27 @@ id<MTLComputePipelineState> make_pso(id<MTLLibrary> lib, NSString* name) {
     return pso;
 }
 
+// Matrix fragment layout is hardware-specific. Verify the lane mapping
+// once on the actual device before using the tiled softmax and mask.
+bool compatible_layout(id<MTLLibrary> lib) {
+    auto op = make_pso(lib, @"tile_layout");
+    if (!op || op.threadExecutionWidth != 32) return false;
+    auto buf = [state().device newBufferWithLength:64*sizeof(float) options:MTLResourceStorageModeShared];
+    if (!buf) return false;
+    auto cmd = [state().queue commandBuffer];
+    auto enc = [cmd computeCommandEncoder];
+    [enc setComputePipelineState:op];
+    [enc setBuffer:buf offset:0 atIndex:0];
+    [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+    [enc endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    if (cmd.status != MTLCommandBufferStatusCompleted) return false;
+    for (int i=0; i<64; ++i)
+        if (static_cast<float*>(buf.contents)[i] != float(i)) return false;
+    return true;
+}
+
 void resolve_mtl(const orvx_buffer_t& buf, id<MTLBuffer> __strong& out_buf, NSUInteger& out_off) {
     auto b1 = persistent_arena().resolve_binding(buf);
     if (b1.found && b1.metal_buffer) {
@@ -1923,6 +1993,24 @@ bool initialize() {
         st.pso_rms_bwd_dw = make_pso(st.builtin_lib, @"orvex_rms_norm_bwd_dw");
         st.pso_swiglu = make_pso(st.builtin_lib, @"orvex_fused_swiglu_vec4");
         st.pso_swiglu_bwd = make_pso(st.builtin_lib, @"orvex_fused_swiglu_bwd_vec4");
+        if ([st.device supportsFamily:MTLGPUFamilyApple7]) {
+            NSError* tile_error = nil;
+            auto lib = [st.device newLibraryWithSource:[NSString stringWithUTF8String:kTileSource]
+                                               options:opts error:&tile_error];
+            if (lib) {
+                st.tile_fwd = make_pso(lib, @"tile_forward");
+                st.tile_dq = make_pso(lib, @"tile_query");
+                st.tile_kv = make_pso(lib, @"tile_kv");
+                st.tiled = st.tile_fwd.threadExecutionWidth == 32 &&
+                           st.tile_dq.threadExecutionWidth == 32 && st.tile_kv.threadExecutionWidth == 32 &&
+                           compatible_layout(lib);
+            } else {
+                NSLog(@"Using generic Orvex attention: %@", tile_error);
+            }
+        }
+#ifdef ORVEX_GPU_AUDIT
+        std::fprintf(stderr, "Metal 64-wide tiled attention enabled=%d\n", int(st.tiled));
+#endif
         st.pso_attn_fwd = make_pso(st.builtin_lib, @"orvex_causal_flash_attn_f32");
         st.pso_attn_bwd_dq = make_pso(st.builtin_lib, @"orvex_causal_flash_attn_bwd_dq_f32");
         st.pso_attn_bwd_dkv = make_pso(st.builtin_lib, @"orvex_causal_flash_attn_bwd_dkv_f32");
@@ -2023,6 +2111,11 @@ void begin_graph() {
     st.graph_active = true;
 }
 
+#ifdef ORVEX_GPU_AUDIT
+thread_local double audit_ms = 0;
+thread_local uint64_t audit_serial = 0, audit_bytes = 0;
+#endif
+
 void end_graph_and_sync() {
     auto& st = state();
     if (!st.graph_active) return;
@@ -2032,6 +2125,15 @@ void end_graph_and_sync() {
     }
     [st.graph_cb commit];
     [st.graph_cb waitUntilCompleted];
+#ifdef ORVEX_GPU_AUDIT
+    if (st.graph_cb.status != MTLCommandBufferStatusCompleted) {
+        NSLog(@"Metal command failed %@", st.graph_cb.error);
+        std::abort();
+    }
+    audit_ms = 1000.0 * (st.graph_cb.GPUEndTime - st.graph_cb.GPUStartTime);
+    audit_bytes = st.device.currentAllocatedSize;
+    ++audit_serial;
+#endif
     st.graph_cb = nil;
     st.graph_active = false;
 }
@@ -2089,6 +2191,27 @@ bool compile_and_dispatch_jit(const KernelCodegen::GeneratedKernel& kernel,
     return true;
 }
 
+// Reuse the immutable MPS operation across repeated shapes. Bound memory
+// per calling thread and keep input/output matrix bindings per dispatch.
+static MPSMatrixMultiplication* matrix_kernel(int m, int n, int k, bool ta, bool tb, float beta, bool half) {
+    struct Slot {
+        int m,n,k;
+        bool ta,tb,half;
+        float beta;
+        MPSMatrixMultiplication* op;
+    };
+    static thread_local Slot cache[16]{};
+    static thread_local unsigned next = 0;
+    for (const auto& s : cache)
+        if (s.op && s.m==m && s.n==n && s.k==k && s.ta==ta && s.tb==tb && s.half==half && s.beta==beta)
+            return s.op;
+    auto& slot = cache[next++ % 16];
+    slot = {m,n,k,ta,tb,half,beta,[[MPSMatrixMultiplication alloc]
+        initWithDevice:state().device transposeLeft:ta transposeRight:tb
+        resultRows:m resultColumns:n interiorColumns:k alpha:1.0 beta:beta]};
+    return slot.op;
+}
+
 void matmul_f32(const orvx_buffer_t& A, const orvx_buffer_t& B, const orvx_buffer_t& C,
                 int M, int N, int K, bool transA, bool transB, float beta) {
     if (!is_available()) return;
@@ -2111,15 +2234,7 @@ void matmul_f32(const orvx_buffer_t& A, const orvx_buffer_t& B, const orvx_buffe
         MPSMatrix* mB = [[MPSMatrix alloc] initWithBuffer:bB offset:oB descriptor:descB];
         MPSMatrix* mC = [[MPSMatrix alloc] initWithBuffer:bC offset:oC descriptor:descC];
 
-        MPSMatrixMultiplication* mm = [[MPSMatrixMultiplication alloc]
-            initWithDevice:st.device
-             transposeLeft:transA ? YES : NO
-            transposeRight:transB ? YES : NO
-                resultRows:M
-             resultColumns:N
-           interiorColumns:K
-                     alpha:1.0
-                      beta:static_cast<double>(beta)];
+        auto mm = matrix_kernel(M, N, K, transA, transB, beta, false);
 
         if (st.graph_active) {
             if (st.graph_enc) {
@@ -2158,15 +2273,7 @@ void matmul_f16_native(const orvx_buffer_t& A_f16, const orvx_buffer_t& B_f16, c
         MPSMatrix* mB = [[MPSMatrix alloc] initWithBuffer:bB offset:oB descriptor:descB];
         MPSMatrix* mC = [[MPSMatrix alloc] initWithBuffer:bC offset:oC descriptor:descC];
 
-        MPSMatrixMultiplication* mm = [[MPSMatrixMultiplication alloc]
-            initWithDevice:st.device
-             transposeLeft:transA ? YES : NO
-            transposeRight:transB ? YES : NO
-                resultRows:M
-             resultColumns:N
-           interiorColumns:K
-                     alpha:1.0
-                      beta:static_cast<double>(beta)];
+        auto mm = matrix_kernel(M, N, K, transA, transB, beta, true);
 
         if (st.graph_active) {
             if (st.graph_enc) {
@@ -2476,9 +2583,10 @@ void causal_attention_f32(const orvx_buffer_t& Q, const orvx_buffer_t& K,
                           const orvx_buffer_t& V, const orvx_buffer_t& O,
                           int seq_len, int num_heads, int head_dim) {
     if (!is_available()) return;
+    const bool tiled = state().tiled && head_dim == 64 && seq_len % 8 == 0;
     @autoreleasepool {
         EncoderScope scope;
-        [scope.enc setComputePipelineState:state().pso_attn_fwd];
+        [scope.enc setComputePipelineState:(tiled ? state().tile_fwd : state().pso_attn_fwd)];
         id<MTLBuffer> bQ = nil, bK = nil, bV = nil, bO = nil;
         NSUInteger oQ = 0, oK = 0, oV = 0, oO = 0;
         resolve_mtl(Q, bQ, oQ);
@@ -2496,8 +2604,8 @@ void causal_attention_f32(const orvx_buffer_t& Q, const orvx_buffer_t& K,
         [scope.enc setBuffer:bO offset:oO atIndex:3];
         [scope.enc setBytes:&params length:sizeof(params) atIndex:4];
 
-        NSUInteger tg = ((head_dim + 31) / 32) * 32;
-        [scope.enc dispatchThreadgroups:MTLSizeMake(seq_len, num_heads, 1)
+        NSUInteger tg = 32;
+        [scope.enc dispatchThreadgroups:MTLSizeMake(tiled ? seq_len / 8 : seq_len, num_heads, 1)
                   threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
     }
 }
@@ -2508,15 +2616,20 @@ void causal_attention_backward_f32(const orvx_buffer_t& Q, const orvx_buffer_t& 
                                    const orvx_buffer_t& dV,
                                    int seq_len, int num_heads, int head_dim) {
     if (!is_available()) return;
+    const bool tiled = state().tiled && head_dim == 64 && seq_len % 8 == 0;
     struct { uint32_t seq_len, num_heads, head_dim; float scale; } params = {
         static_cast<uint32_t>(seq_len), static_cast<uint32_t>(num_heads),
         static_cast<uint32_t>(head_dim), 1.0f / std::sqrt(static_cast<float>(head_dim))
     };
-    NSUInteger tg = ((head_dim + 31) / 32) * 32;
+    NSUInteger tg = 32;
+
+    id<MTLBuffer> stats = [state().device newBufferWithLength:size_t(seq_len)*num_heads*16
+                                                     options:MTLResourceStorageModePrivate];
+    if (!stats) throw std::bad_alloc();
 
     @autoreleasepool {
         EncoderScope scope;
-        [scope.enc setComputePipelineState:state().pso_attn_bwd_dq];
+        [scope.enc setComputePipelineState:(tiled ? state().tile_dq : state().pso_attn_bwd_dq)];
         id<MTLBuffer> bQ = nil, bK = nil, bV = nil, bdO = nil, bdQ = nil;
         NSUInteger oQ = 0, oK = 0, oV = 0, odO = 0, odQ = 0;
         resolve_mtl(Q, bQ, oQ); resolve_mtl(K, bK, oK); resolve_mtl(V, bV, oV);
@@ -2527,13 +2640,14 @@ void causal_attention_backward_f32(const orvx_buffer_t& Q, const orvx_buffer_t& 
         [scope.enc setBuffer:bdO offset:odO atIndex:3];
         [scope.enc setBuffer:bdQ offset:odQ atIndex:4];
         [scope.enc setBytes:&params length:sizeof(params) atIndex:5];
-        [scope.enc dispatchThreadgroups:MTLSizeMake(seq_len, num_heads, 1)
+        [scope.enc setBuffer:stats offset:0 atIndex:6];
+        [scope.enc dispatchThreadgroups:MTLSizeMake(tiled ? seq_len / 8 : seq_len, num_heads, 1)
                   threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
     }
 
     @autoreleasepool {
         EncoderScope scope;
-        [scope.enc setComputePipelineState:state().pso_attn_bwd_dkv];
+        [scope.enc setComputePipelineState:(tiled ? state().tile_kv : state().pso_attn_bwd_dkv)];
         id<MTLBuffer> bQ = nil, bK = nil, bV = nil, bdO = nil, bdK = nil, bdV = nil;
         NSUInteger oQ = 0, oK = 0, oV = 0, odO = 0, odK = 0, odV = 0;
         resolve_mtl(Q, bQ, oQ); resolve_mtl(K, bK, oK); resolve_mtl(V, bV, oV);
@@ -2545,7 +2659,8 @@ void causal_attention_backward_f32(const orvx_buffer_t& Q, const orvx_buffer_t& 
         [scope.enc setBuffer:bdK offset:odK atIndex:4];
         [scope.enc setBuffer:bdV offset:odV atIndex:5];
         [scope.enc setBytes:&params length:sizeof(params) atIndex:6];
-        [scope.enc dispatchThreadgroups:MTLSizeMake(seq_len, num_heads, 1)
+        [scope.enc setBuffer:stats offset:0 atIndex:7];
+        [scope.enc dispatchThreadgroups:MTLSizeMake(tiled ? seq_len / 8 : seq_len, num_heads, 1)
                   threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
     }
 }

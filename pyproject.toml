@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "orvex-ai"
-version = "0.1.8"
+version = "0.1.9"
 description = "Orvex C++20 tensor runtime with Python autograd and language model training tools"
 readme = "README.md"
 license = "Apache-2.0"

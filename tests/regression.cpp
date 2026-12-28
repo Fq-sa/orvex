@@ -162,7 +162,22 @@ static void formats() {
     std::filesystem::remove(tmp.path + "/bpe.json");
 }
 
+static void arena_growth() {
+    constexpr size_t page = UnifiedArena::kPageAlignment;
+    UnifiedArena arena(page);
+    auto first = arena.allocate(page);
+    auto saved = arena.save();
+    auto large = arena.allocate(3 * page, page);
+    check(arena.bytes_capacity() == 4 * page, "Unexpected extra page in large slab");
+    check(reinterpret_cast<uintptr_t>(large.host_ptr) % page == 0, "Misaligned slab");
+    check(arena.resolve_binding(first).found && arena.resolve_binding(large).found,
+          "Lost allocation on slab growth");
+    arena.restore(saved);
+    check(arena.allocate(3 * page, page).host_ptr == large.host_ptr, "Slab not reused");
+}
+
 int main() try {
+    arena_growth();
     gradients(ORVX_BACKEND_CPU);
     if (metal::initialize()) gradients(ORVX_BACKEND_METAL);
     auto kernel = [](OpKind op) {

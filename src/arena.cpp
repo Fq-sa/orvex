@@ -74,7 +74,8 @@ orvx_buffer_t UnifiedArena::allocate(size_t bytes, size_t align) {
             ++active_slab_;
             slabs_[active_slab_].offset = 0;
         } else {
-            add_slab(bytes + align);
+            // New slabs start at a page boundary, already aligned.
+            add_slab(bytes);
             active_slab_ = slabs_.size() - 1;
         }
     }
@@ -120,12 +121,12 @@ UnifiedArena::SlabBinding UnifiedArena::resolve_binding(const orvx_buffer_t& buf
 }
 
 UnifiedArena& persistent_arena() {
-    static UnifiedArena arena(512ULL * 1024ULL * 1024ULL);
+    static UnifiedArena arena(2ULL * 1024ULL * 1024ULL);
     return arena;
 }
 
 UnifiedArena& scratch_arena() {
-    static UnifiedArena arena(512ULL * 1024ULL * 1024ULL);
+    static UnifiedArena arena(2ULL * 1024ULL * 1024ULL);
     return arena;
 }
 
